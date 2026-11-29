@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>StrikeZone</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="stylesheet" href="style.css">
+<script type="importmap">{ "imports": { "three": "/lib/three.module.js" } }</script>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="deathTint"></div>
+
+<div id="hud" class="hidden">
+  <div id="radar"><canvas id="radarCanvas" width="200" height="200"></canvas></div>
+  <div id="dmBoard" class="hidden"><div id="dmTop" class="hidden">SIRALAMA</div><div id="dmLeft" class="dm-col"></div><div id="dmRight" class="dm-col"></div></div>
+  <div id="killSub"></div>
+  <div id="topbar">
+    <div class="team-score a"><span id="scoreA">0</span><small id="aliveA">0</small></div>
+    <div id="timerBox"><div id="phaseLabel">ISINMA</div><div id="timer">--</div></div>
+    <div class="team-score b"><span id="scoreB">0</span><small id="aliveB">0</small></div>
+  </div>
+  <div id="roleTag"></div>
+  <div id="spikeInfo" class="hidden"><div class="sc-ico">◆</div><div class="sc-body"><div id="scTitle"></div><div id="scSub"></div><div id="scHint" class="hidden"></div></div><div id="scTime"></div></div>
+  <div id="killfeed"></div>
+  <div id="miniBars">
+    <div id="protectMini" class="mini hidden"><span>DOĞUŞ KORUMASI</span><div class="rb"><i></i></div></div>
+    <div id="reloadMini" class="mini hidden"><span>DOLDURULUYOR</span><div class="rb"><i></i></div></div>
+  </div>
+  <div id="progCard" class="hidden"><b id="progTitle"></b><div class="pbar"><i></i><span id="progT"></span></div></div>
+  <div id="crosshair"><i class="t"></i><i class="b"></i><i class="l"></i><i class="r"></i><b></b></div>
+  <div id="hitmarker"></div>
+  <div id="dmgIndicators"></div>
+  <div id="banner"><div id="bannerText"></div><div id="bannerSub"></div></div>
+  <div id="notice"></div>
+  <div id="bottomLeft">
+    <div class="hpbar"><div id="hpFill"></div><span class="hp-ico">✚</span><span id="hpVal">100</span></div>
+    <div class="arbar"><div id="arFill"></div><span class="ar-ico"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z"/></svg></span><span id="armorVal">0</span></div>
+  </div>
+  <div id="hotbar"></div>
+  <div id="popups"></div>
+  <div id="bottomRight">
+    <div id="weaponName">P9 Tabanca</div>
+    <div id="ammo"><span id="magVal">12</span><small>/ <span id="resVal">36</span></small></div>
+    <div id="reloadBar"><i></i></div>
+  </div>
+  <div id="specCard" class="hidden"><small>İZLENİYOR</small><b id="specName"></b><span id="specHint">Sol tık: sonraki oyuncu · Fare: döndür · Tekerlek: yakınlaştır</span></div>
+  <div id="deathPanel" class="hidden"><small>ÖLDÜN</small><b id="deathText"></b><div id="respawnBar"><i></i><span id="respawnT"></span></div><span id="deathSub"></span></div>
+  <div id="chatLog"></div>
+  <input id="chatInput" class="hidden" maxlength="120" placeholder="Mesaj (Enter gönder, Esc iptal)">
+  <div id="netInfo"></div>
+</div>
+
+<div id="scope" class="hidden"><div class="ring"></div><div class="lineH"></div><div class="lineV"></div></div>
+<div id="flash"></div>
+
+<div id="scoreboard" class="hidden">
+  <h2>StrikeZone · <span id="sbMap">DEPO</span></h2>
+  <div class="sb-cols">
+    <table id="sbA" class="a"></table>
+    <table id="sbB" class="b"></table>
+  </div>
+</div>
+
+<div id="teamMenu" class="hidden">
+  <h2>Takım Seç</h2>
+  <div class="team-btns">
+    <button data-team="A" class="tbtn a">ALFA<small id="tmA">0 oyuncu</small></button>
+    <button data-team="B" class="tbtn b">BRAVO<small id="tmB">0 oyuncu</small></button>
+  </div>
+  <p>Takım değiştirmek bu rauntta oyundan çıkarır. M / Esc kapat</p>
+</div>
+
+<div id="menu">
+  <div class="menu-wrap">
+    <header class="menu-top">
+      <h1>STRIKE<span>ZONE</span></h1>
+      <div class="top-actions"><button id="btnControls" class="ghost">⌨ Kontroller</button><button id="btnSettings" class="ghost">⚙ Ayarlar</button></div>
+    </header>
+
+    <section id="pMain" class="panel main-grid">
+      <div class="card char-card">
+        <div class="card-title">KARAKTERİN</div>
+        <div class="preview-box"><canvas id="charPreview"></canvas></div>
+        <div class="seg big" id="charSeg"><button data-char="m">ERKEK</button><button data-char="f">KIZ</button></div>
+        <label class="field">Oyuncu adı<span class="name-row"><input id="nameInput" maxlength="16" placeholder="Adını yaz"><button id="nameOk" type="button" title="Adı ayarla">✓</button></span></label>
+      </div>
+      <div class="play-col">
+        <button id="btnBots" class="play-card"><span class="pc-ico">◎</span><span class="pc-txt"><b>BOTLARLA OYNA</b><small>Tek başına, bilgisayara karşı. Mod seç ve hemen başla.</small></span><span class="pc-arrow">›</span></button>
+        <button id="btnLan" class="play-card"><span class="pc-ico">⇄</span><span class="pc-txt"><b>YEREL AĞDA OYNA</b><small>Aynı ağdaki arkadaşlarınla oda kur ya da bir odaya katıl.</small></span><span class="pc-arrow">›</span></button>
+        <div class="hint-box">Arkadaşların tarayıcıya bu adresi yazsın:<b id="addr"></b></div>
+      </div>
+    </section>
+
+    <section id="pSetup" class="panel hidden">
+      <div class="crumbs"><button id="setupBack" class="ghost">‹ Geri</button><h2 id="setupTitle">Botlarla Oyna</h2></div>
+      <label id="roomNameLbl" class="field narrow">Oda adı<input id="roomName" maxlength="28" placeholder="Oda adı"></label>
+      <div class="mode-cards">
+        <button class="mode-card" data-mode="spike"><b>SPIKE</b><small>Saldırı / Savunma · Raunt bazlı</small><p>Saldıranlar Spike'ı A ya da B alanına kurar. Savunanlar bunu engeller ya da kurulan Spike'ı imha eder.</p></button>
+        <button class="mode-card" data-mode="dm"><b>KAOS</b><small>Sürekli yeniden doğma</small><p>Herkes tek ya da takımlı ölüm maçı. Öldürme limitine ilk ulaşan ya da süre bitince önde olan kazanır.</p></button>
+      </div>
+      <div id="setupForm" class="form-groups"></div>
+      <div class="setup-foot"><button id="setupReset" class="ghost">Varsayılana dön</button><button id="setupGo" class="primary big">BAŞLAT ›</button></div>
+    </section>
+
+    <section id="pLan" class="panel hidden">
+      <div class="crumbs"><button id="lanBack" class="ghost">‹ Geri</button><h2>Yerel Ağ Odaları</h2></div>
+      <div id="roomList"></div>
+      <div class="setup-foot"><span class="hint">Liste kendiliğinden yenilenir.</span><button id="lanCreate" class="primary big">+ ODA OLUŞTUR</button></div>
+    </section>
+
+    <section id="pPause" class="panel hidden pause">
+      <h2>DURAKLATILDI</h2>
+      <p id="roomInfo"></p>
+      <div class="pause-btns">
+        <button id="resumeBtn" class="primary big">DEVAM ET</button>
+        <button id="teamBtn">Takım değiştir <kbd>M</kbd></button>
+        <button id="pauseSettings">Ayarlar</button>
+        <button id="pauseControls">Kontroller</button>
+        <button id="leaveBtn" class="danger">Odadan çık</button>
+      </div>
+    </section>
+    <p id="status"></p>
+  </div>
+
+  <div id="settingsModal" class="modal hidden"><div class="modal-card">
+    <h3>Ayarlar</h3>
+    <div class="settings">
+      <label>Fare hassasiyeti <output id="sensOut"></output><input id="sens" type="range" min="0.1" max="4" step="0.05"></label>
+      <label>Görüş açısı (FOV) <output id="fovOut"></output><input id="fov" type="range" min="70" max="110" step="1"></label>
+      <label>Ses <output id="volOut"></output><input id="vol" type="range" min="0" max="1" step="0.05"></label>
+      <label>Grafik kalitesi
+        <select id="gfx"><option value="low">Düşük (zayıf PC)</option><option value="mid">Orta (önerilen)</option><option value="high">Yüksek (güçlü ekran kartı)</option></select>
+      </label>
+      <label>Çözünürlük
+        <select id="res"><option value="auto">Otomatik (FPS'e göre ayarlanır)</option><option value="1">%100 (tam)</option><option value="0.85">%85</option><option value="0.75">%75</option><option value="0.67">%67</option><option value="0.5">%50</option></select>
+      </label>
+    </div>
+    <div class="modal-foot"><button class="primary" data-close>TAMAM</button></div>
+  </div></div>
+
+  <div id="controlsModal" class="modal hidden"><div class="modal-card">
+    <h3>Kontroller</h3>
+    <div class="keys-grid">
+      <kbd>W A S D</kbd><span>Hareket</span>
+      <kbd>Shift</kbd><span>Koş (hızlı, sesli adım)</span>
+      <kbd>Ctrl / C</kbd><span>Eğil / kalk (aç-kapa)</span>
+      <kbd>Boşluk</kbd><span>Zıpla</span>
+      <kbd>Sol tık</kbd><span>Ateş</span>
+      <kbd>Sağ tık (basılı)</kbd><span>Odaklı nişan / dürbün</span>
+      <kbd>R</kbd><span>Şarjör değiştir</span>
+      <kbd>1 – 7 · Tekerlek</kbd><span>Envanter barında silah değiştir</span>
+      <kbd>Q</kbd><span>Bomba at (12 sn bekleme, 10 m etki)</span>
+      <kbd>G</kbd><span>Sis bombası, görüşü keser (20 sn bekleme)</span>
+      <kbd>E</kbd><span>Sağlık kiti, +50 can (15 sn bekleme)</span>
+      <kbd>F</kbd><span>Spike kur / imha et (basılı tut), yerdeki Spike'ı al</span>
+      <kbd>X</kbd><span>Spike'ı bırak</span>
+      <kbd>Tab</kbd><span>Skor tablosu</span>
+      <kbd>M</kbd><span>Takım değiştir</span>
+      <kbd>T</kbd><span>Sohbet</span>
+      <kbd>Esc</kbd><span>Menü</span>
+    </div>
+    <p class="hint">Not: Tarayıcıda Ctrl+W sekmeyi kapatır. Çıkış uyarısı gelirse “İptal”e bas ya da eğilmek için C kullan.</p>
+    <div class="modal-foot"><button class="primary" data-close>TAMAM</button></div>
+  </div></div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

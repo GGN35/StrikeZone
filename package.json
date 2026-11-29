@@ -1,0 +1,9 @@
+{
+  "name": "strikezone",
+  "version": "0.13.26",
+  "description": "StrikeZone - yerel aÄŸ Ã§ok oyunculu taktik FPS",
+  "type": "module",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "license": "UNLICENSED"
+}
