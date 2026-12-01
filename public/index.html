@@ -47,13 +47,16 @@
   </div>
   <div id="specCard" class="hidden"><small>İZLENİYOR</small><b id="specName"></b><span id="specHint">Sol tık: sonraki oyuncu · Fare: döndür · Tekerlek: yakınlaştır</span></div>
   <div id="deathPanel" class="hidden"><small>ÖLDÜN</small><b id="deathText"></b><div id="respawnBar"><i></i><span id="respawnT"></span></div><span id="deathSub"></span></div>
-  <div id="chatLog"></div>
+  <div id="chatLog" class="empty"></div>
+  <div id="chatSuggest" class="hidden"></div>
   <input id="chatInput" class="hidden" maxlength="120" placeholder="Mesaj (Enter gönder, Esc iptal)">
   <div id="netInfo"></div>
 </div>
 
 <div id="scope" class="hidden"><div class="ring"></div><div class="lineH"></div><div class="lineV"></div></div>
 <div id="flash"></div>
+<div id="resumeCard" class="hidden"><span class="rc-mouse"></span><b>Oyuna dönmek için ekrana tıkla</b></div>
+<div id="startCard" class="hidden"><button id="startBtn" type="button">BAŞLAT</button><small id="startSub"></small></div>
 
 <div id="scoreboard" class="hidden">
   <h2>StrikeZone · <span id="sbMap">DEPO</span></h2>
@@ -91,10 +94,12 @@
         <button id="btnLan" class="play-card"><span class="pc-ico">⇄</span><span class="pc-txt"><b>YEREL AĞDA OYNA</b><small>Aynı ağdaki arkadaşlarınla oda kur ya da bir odaya katıl.</small></span><span class="pc-arrow">›</span></button>
         <div class="hint-box">Arkadaşların tarayıcıya bu adresi yazsın:<b id="addr"></b></div>
       </div>
+      <span id="verTag"></span>
     </section>
 
     <section id="pSetup" class="panel hidden">
       <div class="crumbs"><button id="setupBack" class="ghost">‹ Geri</button><h2 id="setupTitle">Botlarla Oyna</h2></div>
+      <div id="setupNotice" class="hidden"></div>
       <label id="roomNameLbl" class="field narrow">Oda adı<input id="roomName" maxlength="28" placeholder="Oda adı"></label>
       <div class="mode-cards">
         <button class="mode-card" data-mode="spike"><b>SPIKE</b><small>Saldırı / Savunma · Raunt bazlı</small><p>Saldıranlar Spike'ı A ya da B alanına kurar. Savunanlar bunu engeller ya da kurulan Spike'ı imha eder.</p></button>
@@ -111,7 +116,7 @@
     </section>
 
     <section id="pPause" class="panel hidden pause">
-      <h2>DURAKLATILDI</h2>
+      <h2>MENÜ</h2>
       <p id="roomInfo"></p>
       <div class="pause-btns">
         <button id="resumeBtn" class="primary big">DEVAM ET</button>

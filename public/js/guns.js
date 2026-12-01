@@ -2,9 +2,14 @@
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from '/lib/addons/RoundedBoxGeometry.js';
 import { mergeGeometries } from '/lib/addons/utils/BufferGeometryUtils.js';
+import { convMat } from './quality.js';
 
 let GUN_Q = 'mid';
-export function setGunQuality(q) { GUN_Q = q; }
+export function setGunQuality(q) { // oyun sırasında da değişebilir: önbellekteki malzemeler dönüştürülür
+  GUN_Q = q;
+  if (M) for (const k in M) M[k] = convMat(M[k], q);
+  for (const c of liteCache.values()) for (const p of c.parts) p.mat = convMat(p.mat, q);
+}
 
 let M = null;
 function mats() {

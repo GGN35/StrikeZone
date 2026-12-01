@@ -2,14 +2,22 @@
 // İki cinsiyet de birebir aynı kutulardan oluşur (aynı boy, gövde, kol ve bacak ölçüleri = eşit hedef);
 // fark yalnızca boyamadadır. Kemiklerle kod içinden animasyon.
 import * as THREE from 'three';
+import { convMat } from './quality.js';
 import { makeGunLite } from './guns.js';
 import { TEAMS } from '/shared/weapons.js';
 
 let QUALITY = 'mid';
-export function setCharQuality(q) { QUALITY = q; }
+export function setCharQuality(q) { // oyun sırasında da değişebilir: önbellekteki malzemeler dönüştürülür
+  QUALITY = q;
+  for (const K of kitCache.values()) K.mat = convMat(K.mat, q);
+}
 
 const PX = 0.0588;        // 1 piksel (model uzayında; 32 piksel ≈ 1.88 m)
-const BODY_SCALE = 1.05;  // tüm gövde (kollar, silah dahil) bu oranda büyütülür => boy ≈ 2 m
+const BODY_SCALE = 1.157625; // tüm gövde (kollar, elindeki silah dahil) bu oranda büyütülür (1.05 x 1.05 x 1.05) => boy ≈ 2.24 m
+
+// ceset yer çekimi: zemin yüksekliğini veren işlev (harita yüklenince main.js ayarlar)
+let groundAt = null;
+export function setCharGround(fn) { groundAt = fn; }
 
 // ---------------------------------------------------------------- renk yardımcıları
 const hex = h => [(h >> 16) & 255, (h >> 8) & 255, h & 255];
@@ -282,7 +290,7 @@ function nameSprite(text, color) {
   // derinlik testi açık: duvar arkasından görünmez (yalnızca görüşteki oyuncular);
   // dünyada sabit boyut: oyuncu uzaklaştıkça yazı da küçülür
   const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: t, depthTest: true, depthWrite: false, transparent: true, fog: false }));
-  s.scale.set(1.155, 0.289, 1); s.renderOrder = 10; // %5 büyütülmüş
+  s.scale.set(1.274, 0.318, 1); s.renderOrder = 10; // üç kez %5 büyütülmüş
   return s;
 }
 
@@ -367,7 +375,7 @@ export class Character {
 
   setName(name, show) {
     if (this.tag) { this.root.remove(this.tag); this.tag.material.map.dispose(); this.tag = null; }
-    if (show) { this.tag = nameSprite(name, TEAMS[this.team].css); this.tag.position.y = 2.3; this.root.add(this.tag); }
+    if (show) { this.tag = nameSprite(name, TEAMS[this.team].css); this.tag.position.y = 2.54; this.root.add(this.tag); }
   }
 
   setWeapon(id) {
@@ -399,7 +407,18 @@ export class Character {
     this.root.rotation.y = st.yaw;
     const R = this.rig;
     if (!st.alive) {
-      if (!this.dead) { this.dead = true; this.deadT = 0; this.fallDir = Math.random() < 0.5 ? 1 : -1; }
+      if (!this.dead) {
+        this.dead = true; this.deadT = 0; this.fallDir = Math.random() < 0.5 ? 1 : -1;
+        // havada / yüksekte ölen ceset yer çekimiyle zemine düşer
+        this.corpseY = st.y; this.corpseV = 0; this.corpseKey = st.x + ',' + st.z;
+        this.groundY = groundAt ? Math.min(st.y, groundAt(st.x, st.y, st.z)) : st.y;
+      }
+      const key = st.x + ',' + st.z;
+      if (key !== this.corpseKey) { this.corpseKey = key; this.groundY = groundAt ? Math.min(st.y, groundAt(st.x, st.y, st.z)) : st.y; this.corpseY = st.y; this.corpseV = 0; }
+      if (this.corpseY > this.groundY) {
+        this.corpseV -= 18 * dt; this.corpseY = Math.max(this.groundY, this.corpseY + this.corpseV * dt);
+      }
+      this.root.position.y = this.corpseY;
       this.deadT = Math.min(1, this.deadT + dt * 2.4);
       const k = 1 - (1 - this.deadT) ** 3;
       // gövde tamamen yatar (sırt ya da yüz üstü), yere gömülmesin diye biraz yükselir
@@ -425,7 +444,7 @@ export class Character {
 
     this.crouchK += ((st.crouch ? 1 : 0) - this.crouchK) * Math.min(1, dt * 12);
     const ck = this.crouchK;
-    const sp = Math.min(1.2, st.speed / 6.27);
+    const sp = Math.min(1.2, st.speed / 7.2); // adım animasyonu hıza göre (yürüme ≈ 6 m/sn)
     this.phase += dt * (3 + st.speed * 1.5);
     const sw = Math.sin(this.phase) * 0.6 * sp * (1 - ck * 0.5);
     // bacaklar: -X = ileri salınım, +X diz bükülmesi

@@ -5,10 +5,11 @@ import { WEAPONS, WEAPON_IDS, TEAMS, KILL_NAMES, HOTBAR, GEAR, spreadFor } from 
 const dynCross = () => !roomInfo || roomInfo.settings.dynCross !== false;
 import { makeIcons } from './icons.js';
 import { VERSION } from '/shared/version.js';
-import { PLAYER, moveAndCollide, blockedAt, raycastMap, rayPlayer, dirFromAngles, smokeBlocks, spikeReachable } from '/shared/physics.js';
+import { PLAYER, moveAndCollide, blockedAt, raycastMap, rayPlayer, dirFromAngles, smokeBlocks, spikeReachable, groundBelow } from '/shared/physics.js';
 import { MODES, fieldsFor, fmtValue, sanitize, defaults } from '/shared/modes.js';
-import { buildWorld, pregenTextures } from './world.js';
-import { Character, setCharQuality } from './characters.js';
+import { buildWorld, disposeWorld, pregenTextures } from './world.js';
+import { convTree } from './quality.js';
+import { Character, setCharQuality, setCharGround } from './characters.js';
 import { setGunQuality } from './guns.js';
 import { Preview } from './preview.js';
 import { ViewModel } from './viewmodel.js';
@@ -49,13 +50,13 @@ let mouseDX = 0, mouseDY = 0;
 let killStreak = 0, lastKillT = 0;
 const spec = { yaw: 0, pitch: 0.32, dist: 4.2, pos: new THREE.Vector3(), focus: new THREE.Vector3(), lastMouse: -1e9, target: null, init: false };
 let joined = false, specIdx = 0, lastSend = 0, stepT = 0, wasGround = true, fallV = 0, useHeld = false;
-let MAP = getMap('carsi');
+let MAP = getMap('carsi'), siteMarkers = null;
 const isDM = () => round.mode === 'dm';
 const isFFA = () => !!(roomInfo && roomInfo.settings.mode === 'dm' && roomInfo.settings.teams === 'ffa');
 const isEnemy = r => isFFA() || r.team !== me.team;
 
 // ------------------------------------------------ Three.js
-let renderer, scene, camera, vm, fx, radar, spikeView;
+let renderer, scene, camera, vm, fx, radar, spikeView, world = null;
 const audio = new Audio();
 audio.setVolume(settings.vol);
 let pixelScale = 1, maxScale = 1, minScale = 0.6, pendingScale = 0;
@@ -78,18 +79,48 @@ function init3D() {
   camera.rotation.order = 'YXZ';
   scene.add(camera);
   vm = new ViewModel(innerWidth / innerHeight); vm.setChar(settings.char);
-  if (QUALITY !== 'low') { // yansıma haritası yalnızca orta/yüksekte (düşükte malzemeler zaten basit)
-    const pm = new THREE.PMREMGenerator(renderer);
-    const env = pm.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environment = env; scene.environmentIntensity = 0.35;
-    vm.scene.environment = env; vm.scene.environmentIntensity = 0.7;
-  }
+  setEnv();
   fx = new Effects(scene, QUALITY);
   spikeView = new SpikeView(scene, audio);
   hud.buildHotbar(makeIcons(HOTBAR));
   addEventListener('resize', onResize);
   onResize();
   requestAnimationFrame(loop);
+}
+
+// yansıma haritası yalnızca orta/yüksekte (düşükte malzemeler zaten basit); gece kısık
+let envTex = null;
+function setEnv() {
+  if (QUALITY === 'low') { scene.environment = vm.scene.environment = null; return; }
+  if (!envTex) { const pm = new THREE.PMREMGenerator(renderer); envTex = pm.fromScene(new RoomEnvironment(), 0.04).texture; pm.dispose(); }
+  scene.environment = vm.scene.environment = envTex;
+  const night = roomInfo && roomInfo.settings.night && !MAP.theme.indoor;
+  scene.environmentIntensity = night ? 0.15 : 0.35; vm.scene.environmentIntensity = night ? 0.32 : 0.7;
+}
+// grafik ayarını anında uygula (oyun sırasında da): malzemeler, dünya, çözünürlük, yansıma, namlu ışığı.
+// Kenar yumuşatma (antialias) yalnız sayfa yenilenince değişir.
+function applyQuality(q) {
+  if (!['low', 'mid', 'high'].includes(q) || q === QUALITY) return false;
+  QUALITY = q; setCharQuality(q); setGunQuality(q);
+  if (!renderer) return true;
+  maxScale = q === 'high' ? Math.min(window.devicePixelRatio, 1.5) : q === 'mid' ? Math.min(window.devicePixelRatio, 1) : 1;
+  minScale = q === 'low' ? 0.6 : 0.7;
+  pixelScale = settings.res === 'auto' ? maxScale : maxScale * +settings.res;
+  renderer.setPixelRatio(pixelScale); renderer.setSize(innerWidth, innerHeight, false);
+  if (q === 'low') scene.remove(fx.light); else scene.add(fx.light);
+  const had = !!world; disposeWorld(world); world = null;
+  convTree(scene, q); convTree(vm.scene, q); // oyuncular, silahlar, ceset, işaretler
+  if (had) world = buildWorld(scene, q, MAP, !!roomInfo.settings.night);
+  setEnv();
+  if (joined) $('netInfo').textContent = $('netInfo').textContent.replace(/(düşük|orta|yüksek) grafik/, `${QLABEL[q]} grafik`);
+  if (renderer.compileAsync) renderer.compileAsync(scene, camera).catch(() => {});
+  return true;
+}
+// sunucu (setpresets) ya da ayarlar menüsü
+function setGfx(q, fromServer) {
+  settings.gfx = q; if (!fromServer) settings.gfxChosen = true; saveSettings();
+  $('gfx').value = q;
+  if (applyQuality(q) && fromServer && joined) hud.notice(`Sunucu grafik ayarını ${QLABEL[q]} yaptı`);
 }
 
 function onResize() {
@@ -102,14 +133,15 @@ function onResize() {
 
 function vfovFromH(hdeg, aspect) { return THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(hdeg) / 2) / aspect)); }
 function curZoom() { const w = curW(); return w.ads ? 1 + (w.ads.zoom - 1) * wst.adsK : 1; }
-function scoped() { const w = curW(); return !!(w.ads && w.ads.scope && wst.adsK > 0.95); }
+function scoped() { const w = curW(); return !!(w.ads && w.ads.scope && wst.adsK > 0.95); } // tam isabet (yakınlaşma bitti)
+function scopeVis() { const w = curW(); return !!(w.ads && w.ads.scope && wst.adsK > 0.12); } // dürbün görüntüsü: yakınlaşma başlar başlamaz
 function updateFov() {
   const v = vfovFromH(settings.fov, Math.max(camera.aspect, 1.0)) / curZoom();
   if (Math.abs(camera.fov - v) > 0.01) { camera.fov = v; camera.updateProjectionMatrix(); }
 }
 
 // ------------------------------------------------ Ağ
-let ws = null, timeOffset = 0, bestRtt = 1e9;
+let ws = null, timeOffset = 0, bestRtt = 1e9, restarting = false;
 const serverNow = () => performance.now() + timeOffset;
 const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
 
@@ -119,7 +151,11 @@ function connect() {
   ws.onmessage = e => { try { onMessage(JSON.parse(e.data)); } catch (err) { console.error(err); } };
   ws.onclose = () => {
     joined = false;
-    $('status').textContent = 'Sunucu bağlantısı koptu. Sunucunun açık olduğundan emin olup sayfayı yenile (F5).';
+    if (restarting) { // sunucu yeniden başlıyor: açılınca sayfa kendiliğinden yenilenir
+      $('status').textContent = 'Sunucu yeniden başlatılıyor...';
+      const wait = () => fetch('/', { cache: 'no-store' }).then(r => { if (r.ok) location.reload(); else setTimeout(wait, 700); }).catch(() => setTimeout(wait, 700));
+      setTimeout(wait, 800);
+    } else $('status').textContent = 'Sunucu bağlantısı koptu. Sunucunun açık olduğundan emin olup sayfayı yenile (F5).';
     showPanel('pMain'); showMenu(true);
   };
 }
@@ -156,6 +192,11 @@ function confirmName() {
   if (!$('nameOk').classList.contains('dirty') || $('nameInput').disabled) return;
   sendHello();
 }
+// ceset zemini: gövdenin altındaki en yüksek zemin (orta + 4 köşe ışını)
+function groundFn(solids) {
+  return (x, y, z) => { let g = -1e9; for (const [ox, oz] of [[0, 0], [0.22, 0], [-0.22, 0], [0, 0.22], [0, -0.22]]) g = Math.max(g, groundBelow(solids, x + ox, y + 0.3, z + oz)); return g; };
+}
+const knifeOnly = () => !!(roomInfo && roomInfo.settings.knifeOnly);
 function maxHp() { return (roomInfo && roomInfo.settings && roomInfo.settings.maxHp) || 100; }
 function canDropSpike() {
   return !isDM() && roomInfo && roomInfo.settings.spikeDrop && me.alive && !me.action && spike && spike.state === 'carried' && spike.carrier === me.id;
@@ -170,32 +211,42 @@ function onMessage(m) {
   switch (m.type) {
     case 'lobby':
       applyServerPrefs(m);
+      { const cr = sessionStorage.getItem('sz_copyroom'); // /copyroom: aynı ayarlarla yeni oda
+        if (cr && !joined) { // oda kurma menüsü, ayarlar kopyalanan odanınki gibi dolu; oyuncu düzenleyip kurar
+          sessionStorage.removeItem('sz_copyroom');
+          try { const c = JSON.parse(cr); if (c.private && !allowBots) throw 0; openSetup(!c.private, c); setupNotice(`${c.name} kopyalandı`); } catch {}
+        } }
       for (const r of m.rooms) if (r.map) pregenTextures(getMap(r.map), QUALITY);
       renderRooms(m.rooms);
       if (m.version !== VERSION) $('status').innerHTML = `<b style="color:#ff6a5a">Sunucu eski sürümde çalışıyor (${m.version || 'eski'} ≠ ${VERSION}).</b><br>start.bat penceresini kapatıp yeniden aç, sonra sayfayı yenile.`;
       break;
-    case 'prefs': if ('lockTeams' in m) setLockTeams(!!m.lockTeams); break;
+    case 'prefs': if ('lockTeams' in m) setLockTeams(m.lockTeams); break;
+    case 'gfx': setGfx(m.preset, true); break; // konsol: setpresets
+    case 'restart': restarting = true; break; // konsol: reset (bağlantı kopunca sunucu açılana dek beklenir)
     case 'joinfail': $('status').textContent = m.why; break;
     case 'kicked': joined = false; sessionStorage.setItem('sz_kicked', m.why || ''); location.reload(); break;
     case 'banned': joined = false; document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#ff6a5a;font:600 24px Segoe UI">Bu sunucuya girişin engellendi.</div>'; break;
     case 'welcome': {
       me.id = m.id; me.team = m.team; joined = true;
-      setLockTeams(!!m.lockTeams);
+      setLockTeams(m.lockTeams);
       $('status').textContent = '';
       roomInfo = m.room;
       timeOffset = m.t - performance.now();
       vm.setTeam(m.team);
       MAP = getMap(roomInfo.settings.map);
       if (roomInfo.sites) MAP = { ...MAP, sites: roomInfo.sites }; // rastgele alanlar
-      buildWorld(scene, QUALITY, MAP);
+      disposeWorld(world); world = buildWorld(scene, QUALITY, MAP, !!roomInfo.settings.night);
+      setCharGround(groundFn(MAP.solids));
       renderer.toneMappingExposure = MAP.theme.exposure || 1.05;
+      setEnv(); // gece: yansıma ışığı da kısılır
       radar = new Radar($('radarCanvas'), MAP);
-      if (roomInfo.settings.mode === 'spike') addSiteMarkers(scene, MAP);
+      if (roomInfo.settings.mode === 'spike') siteMarkers = addSiteMarkers(scene, MAP);
       if (renderer.compileAsync) renderer.compileAsync(scene, camera).catch(() => {}); else renderer.compile(scene, camera); // donmadan derle
       showMenu(false); hud.show(true);
       const mode = MODES[roomInfo.settings.mode].name;
       hud.banner(roomInfo.name, `${mode} · ${isFFA() ? 'Herkes tek' : TEAMS[m.team].name + ' takımındasın'} · ${m.map}`, isFFA() ? '#fff' : TEAMS[m.team].css);
       $('roomInfo').textContent = `${roomInfo.name} — ${mode}`;
+      hud.clearChat(); // sohbet "Komutlar için eğik çizgi (/) koyun." satırıyla başlar
       break;
     }
     case 'pong': {
@@ -209,7 +260,8 @@ function onMessage(m) {
     case 'me': {
       const prevTeam = me.team;
       if (m.hp > me.hp && me.alive && m.alive) audio.healSound();
-      Object.assign(me, { hp: m.hp, armor: m.armor, team: m.team, cdNade: m.cdNade, cdHeal: m.cdHeal, cdSmoke: m.cdSmoke || 0, protectUntil: m.protectUntil });
+      if (m.spectator && !me.spectator) hud.notice('Maç sürüyor: izleyicisin, bekleme etabında doğacaksın');
+      Object.assign(me, { hp: m.hp, armor: m.armor, team: m.team, cdNade: m.cdNade, cdHeal: m.cdHeal, cdSmoke: m.cdSmoke || 0, protectUntil: m.protectUntil, spectator: !!m.spectator });
       if (m.ammo) me.ammo = JSON.parse(JSON.stringify(m.ammo));
       if (prevTeam !== m.team) { vm.setTeam(m.team); for (const r of remotes.values()) r.char && r.char.setName(r.name, true); }
       if (!m.alive && me.alive) die(null);
@@ -229,7 +281,9 @@ function onMessage(m) {
     case 'round': {
       const prev = round.phase;
       round = m;
+      refreshTeamLock();
       if (prev !== m.phase && m.phase === 'buy') audio.ui('round');
+      if (prev !== m.phase && (m.phase === 'end' || m.phase === 'over')) hud.clearChat(); // raunt / maç sonunda sohbet temizlenir
       if (prev !== m.phase && m.phase === 'live' && m.mode === 'spike') { audio.ui('go'); if (ui === 'buy') closeUI(); }
       if (prev !== m.phase && (m.phase === 'end' || m.phase === 'over') && m.winner != null) {
         const won = m.ffa ? m.winner === me.id : m.winner === me.team;
@@ -259,6 +313,13 @@ function onMessage(m) {
     case 'heal': break;
     case 'smoke': fx.smoke(m.id, m.pos, m.r, performance.now() + (m.until - serverNow()), MAP.solids); audio.whoosh({ x: m.pos[0], y: m.pos[1], z: m.pos[2] }); break;
     case 'smokeclear': fx.clearSmokes(); break;
+    case 'sites': { // rastgele alanlar yeniden seçildi (yeni maç / raunt)
+      MAP = { ...MAP, sites: m.sites }; if (roomInfo) roomInfo.sites = m.sites;
+      if (radar) radar.map = MAP;
+      if (siteMarkers) scene.remove(siteMarkers);
+      siteMarkers = addSiteMarkers(scene, MAP);
+      break;
+    }
     case 'msg':
       if (m.small) hud.notice(m.text);
       else hud.banner(m.text, m.sub, m.team ? TEAMS[m.team].css : (m.go ? '#6effa0' : '#fff'));
@@ -277,7 +338,7 @@ function onMessage(m) {
       if (m.hs) {
         const n = Math.max(1, m.n || 1);
         for (let i = 0; i < n; i++) {
-          hud.popup('Kafadan!', new THREE.Vector3(m.x + (i ? (Math.random() - 0.5) * 0.4 : 0), m.y + (m.c ? 1.55 : 2.05) + i * 0.12, m.z));
+          hud.popup('Kafadan!', new THREE.Vector3(m.x + (i ? (Math.random() - 0.5) * 0.4 : 0), m.y + (m.c ? 1.63 : 2.15) + i * 0.12, m.z));
           audio.xp(i * 0.07);
         }
         if (m.k) audio.ui('kill');
@@ -305,7 +366,14 @@ function onMessage(m) {
     }
     case 'leave': { const r = remotes.get(m.id); if (r) { r.char && r.char.dispose(scene); remotes.delete(m.id); } break; }
     case 'buyfail': hud.notice(m.why); audio.ui('deny'); break;
-    case 'chat': hud.chat(m.name, m.team, m.text); audio.ui('tick'); break;
+    case 'chat': { const pop = chatPops(m.id); hud.chat(m.name, m.team, m.text, pop); if (pop) audio.ui('tick'); break; }
+    case 'tell': { // özel mesaj (/tell)
+      const inc = m.from != null, pop = inc ? chatPops(m.fromId) : true;
+      hud.chatTell(inc ? `${m.from} → sen` : `sen → ${m.to}`, m.text, pop);
+      if (pop && inc) audio.ui('tick');
+      break;
+    }
+    case 'chatsys': hud.chatSystem(m.text); break;
   }
 }
 
@@ -345,8 +413,11 @@ function onSnapshot(m) {
       r.char.setName(r.name, true);
       r.snaps.length = 0;
     }
-    r.snaps.push({ t: m.t, x, y, z, yaw, pitch, c: c || act, w: WEAPON_IDS[wi] || 'p9', alive: !!alive, prot: !!prot });
-    if (r.snaps.length > 40) r.snaps.shift();
+    // konumun gerçek zamanı (oyuncunun gönderdiği an); sunucu tick'inin zamanı değil => düzgün aralıklı hareket
+    const pt = p[12] || m.t, last = r.snaps[r.snaps.length - 1];
+    const snap = { t: pt, x, y, z, yaw, pitch, c: c || act, w: WEAPON_IDS[wi] || 'p9', alive: !!alive, prot: !!prot };
+    if (last && pt <= last.t) { last.alive = snap.alive; last.w = snap.w; last.prot = snap.prot; last.c = snap.c; } // yeni konum yok: yalnız durum
+    else { r.snaps.push(snap); if (r.snaps.length > 40) r.snaps.shift(); }
   }
   for (const [id, r] of remotes) if (!seen.has(id)) { r.char && r.char.dispose(scene); remotes.delete(id); }
   // bombalar
@@ -407,15 +478,31 @@ function updateNades(rt, dt) {
 
 function lerpAngle(a, b, k) { let d = b - a; while (d > Math.PI) d -= Math.PI * 2; while (d < -Math.PI) d += Math.PI * 2; return a + d * k; }
 
-const INTERP = 100;
+const INTERP = 120;
+// oynatma saati: sunucu saatinin INTERP gerisinde, kare kare düzgün ilerler (saat düzeltmeleri sıçrama yapmaz)
+let renderT = 0;
+function advanceRenderT(realDt) {
+  const target = serverNow() - INTERP;
+  if (!renderT || Math.abs(target - renderT) > 250) renderT = target;
+  else renderT += realDt * 1000 + (target - renderT) * 0.08;
+  return renderT;
+}
 function sampleRemote(r, t) {
   const s = r.snaps;
   if (!s.length) return null;
   if (t <= s[0].t) return s[0];
+  const n = s.length;
+  // yeni konum gecikirse son hızla kısa süre (en çok 80 ms) devam et; donup sıçramasın
+  if (t > s[n - 1].t && n > 1) {
+    const a = s[n - 2], b = s[n - 1], ex = Math.min(80, t - b.t), k = ex / Math.max(1, b.t - a.t);
+    if (!b.alive || !a.alive || b.t - a.t > 200) return b;
+    return { ...b, x: b.x + (b.x - a.x) * k, y: b.y + (b.y - a.y) * k, z: b.z + (b.z - a.z) * k };
+  }
   for (let i = s.length - 1; i > 0; i--) {
     if (s[i - 1].t <= t) {
       const a = s[i - 1], b = s[i];
       if (t >= b.t) return b;
+      if (a.alive !== b.alive) return b; // ölüm/doğuş: haritada kayarak geçmesin
       const k = (t - a.t) / Math.max(1, b.t - a.t);
       return { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k, yaw: lerpAngle(a.yaw, b.yaw, k),
         pitch: a.pitch + (b.pitch - a.pitch) * k, c: k < 0.5 ? a.c : b.c, w: b.w, alive: b.alive };
@@ -447,7 +534,7 @@ function onRemoteShot(m) {
 }
 
 // ------------------------------------------------ Silah mantığı
-function owns(id) { return HOTBAR.includes(id); }
+function owns(id) { return knifeOnly() ? id === 'knife' : HOTBAR.includes(id); }
 function curW() { return WEAPONS[me.cur]; }
 function reloading() { return wst.reloadEnd > 0; }
 
@@ -466,7 +553,7 @@ function switchWeapon(id, silent) {
 
 function slotWeapon(n) { return HOTBAR[n]; }
 function cycleWeapon(dir) {
-  const list = HOTBAR;
+  const list = HOTBAR.filter(owns);
   const i = list.indexOf(me.cur);
   switchWeapon(list[(i + dir + list.length) % list.length]);
 }
@@ -489,6 +576,8 @@ function eyePos() {
   return [me.pos.x, me.pos.y + eh, me.pos.z];
 }
 function hSpeed() { return Math.hypot(me.vel.x, me.vel.z); }
+const speedMul = () => (roomInfo && roomInfo.settings.speedMul) || 1; // oda ayarı: oyuncu hızı (1x-2x)
+function normSpeed() { return hSpeed() / speedMul(); } // isabet, adım sesi ve silah sallanması hız ayarından etkilenmez
 function adsForSpread(w) { return w.ads && w.ads.scope ? (scoped() ? 1 : 0) : wst.adsK; }
 
 function updateWeapon(dt) {
@@ -501,10 +590,10 @@ function updateWeapon(dt) {
   }
   // nişan alma (sağ tık basılı)
   const wantAds = rmbDown && locked && me.alive && !ui && !w.melee && !reloading() && !me.action && t >= wst.drawEnd && t >= wst.boltUntil;
-  const prevScoped = scoped();
+  const prevScoped = scopeVis();
   wst.adsK += ((wantAds ? 1 : 0) - wst.adsK) * Math.min(1, dt * (w.ads && w.ads.scope ? 16 : 12));
   if (!wantAds && wst.adsK < 0.02) wst.adsK = 0;
-  if (scoped() !== prevScoped) audio.ui('scope');
+  if (scopeVis() !== prevScoped) audio.ui('scope');
 
   // geri tepme toparlanması: seri atışta atışlar arası beklenir, ama en fazla 120 ms (yavaş silahlarda kamera yukarıda takılı kalmasın)
   if (t - wst.lastShot > Math.min(1000 / (w.rate || 5) + 60, 120)) {
@@ -539,7 +628,7 @@ function fire(w, a) {
   }
   const eye = eyePos();
   const yaw = me.yaw + wst.recoilY, pitch = me.pitch + wst.recoilP;
-  const spread = spreadFor(w, { speed: hSpeed(), onGround: me.onGround, crouch: me.crouch, ads: adsForSpread(w), bloom: wst.bloom }, dynCross());
+  const spread = spreadFor(w, { speed: normSpeed(), onGround: me.onGround, crouch: me.crouch, ads: adsForSpread(w), bloom: wst.bloom }, dynCross());
   const fwd = new THREE.Vector3(...dirFromAngles(yaw, pitch));
   const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
   const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
@@ -549,7 +638,7 @@ function fire(w, a) {
     const d = fwd.clone().addScaledVector(right, Math.cos(th) * rr).addScaledVector(up, Math.sin(th) * rr).normalize();
     dirs.push([+d.x.toFixed(5), +d.y.toFixed(5), +d.z.toFixed(5)]);
   }
-  send({ type: 'shoot', w: w.id, o: eye.map(v => +v.toFixed(3)), d: dirs, t: Math.round(serverNow() - INTERP) });
+  send({ type: 'shoot', w: w.id, o: eye.map(v => +v.toFixed(3)), d: dirs, t: Math.round(renderT || serverNow() - INTERP) });
 
   vm.fire(w.melee);
   audio.shot(w.id, null);
@@ -558,9 +647,9 @@ function fire(w, a) {
     const mz = vm.muzzleWorld(_v1);
     camera.updateMatrixWorld();
     mz.applyMatrix4(camera.matrixWorld);
-    if (scoped()) mz.set(eye[0], eye[1] - 0.1, eye[2]);
+    if (scopeVis()) mz.set(eye[0], eye[1] - 0.1, eye[2]);
     fx.localFlash(mz);
-    const rt = serverNow() - INTERP;
+    const rt = renderT || serverNow() - INTERP;
     for (const d of dirs) {
       const h = raycastMap(eye, d, 250, MAP.solids);
       let best = h ? h.t : 250, flesh = false;
@@ -590,6 +679,7 @@ function fire(w, a) {
 function gearLeft(k) { return Math.max(0, ((k === 'nade' ? me.cdNade : k === 'smoke' ? me.cdSmoke : me.cdHeal) - serverNow()) / 1000); }
 function throwNade() {
   if (!me.alive || me.action || round.phase === 'buy' && !isDM()) return;
+  if (knifeOnly()) { audio.ui('deny'); hud.notice('Bıçak maçında bomba kilitli'); return; }
   if (gearLeft('nade') > 0) { audio.ui('deny'); return; }
   const d = dirFromAngles(me.yaw + wst.recoilY, me.pitch + wst.recoilP);
   send({ type: 'throw', d: d.map(v => +v.toFixed(4)) });
@@ -623,7 +713,7 @@ function openUI(name) {
 function closeUI(relock = true) {
   const was = ui; ui = null;
   $('teamMenu').classList.add('hidden');
-  $('chatInput').classList.add('hidden');
+  $('chatInput').classList.add('hidden'); $('hud').classList.remove('chatting');
   showMenu(false);
   if (was && joined && relock) lockPointer();
 }
@@ -639,7 +729,11 @@ function showMenu(on) {
   if (on && joined) { ui = 'pause'; pauseOpenedAt = performance.now(); }
   else if (!on && ui === 'pause') ui = null;
 }
-function showPanel(id) { for (const p of ['pMain', 'pSetup', 'pLan', 'pPause']) $(p).classList.toggle('hidden', p !== id); }
+function showPanel(id) {
+  for (const p of ['pMain', 'pSetup', 'pLan', 'pPause']) $(p).classList.toggle('hidden', p !== id);
+  if (id !== 'pSetup') setupNotice(''); // "kopyalandı" bildirimi oda kurma ekranından çıkınca gider
+}
+function setupNotice(t) { const el = $('setupNotice'); if (!el) return; el.textContent = t; el.classList.toggle('hidden', !t); }
 
 // ------------------------------------------------ Ana menü: karakter, modlar ve odalar
 const preview = new Preview($('charPreview'), () => !$('menu').classList.contains('hidden') && !$('pMain').classList.contains('hidden'));
@@ -653,33 +747,49 @@ setChar(settings.char === 'f' ? 'f' : 'm');
 
 const setup = { lan: false, mode: 'spike', values: null };
 function setupKey() { return `sz_setup_${setup.mode}_${setup.lan ? 'lan' : 'bot'}`; }
-function openSetup(lan) {
+// copy: /copyroom ile gelen oda ({ mode, settings, name }) => ayarlar o odanınki gibi dolu gelir
+function openSetup(lan, copy) {
   setup.lan = lan;
   $('setupTitle').textContent = lan ? 'Yerel Ağ Odası Oluştur' : 'Botlarla Oyna';
   $('roomNameLbl').classList.toggle('hidden', !lan);
-  $('roomName').value = localStorage.getItem('sz_roomname') || `${playerName()} odası`;
+  $('roomName').value = copy ? `${copy.name} kopyası`.slice(0, 28) : localStorage.getItem('sz_roomname') || `${playerName()} odası`;
   $('setupGo').textContent = lan ? 'ODA OLUŞTUR ›' : 'BAŞLAT ›';
-  selectMode(setup.mode);
+  selectMode(copy ? copy.mode : setup.mode, false, copy && copy.settings);
   showPanel('pSetup');
 }
-function selectMode(mode, reset) {
+function selectMode(mode, reset, preset) {
   setup.mode = mode;
   document.querySelectorAll('.mode-card').forEach(t => t.classList.toggle('on', t.dataset.mode === mode));
-  const saved = reset ? null : JSON.parse(localStorage.getItem(setupKey()) || 'null');
+  const saved = reset ? null : preset || JSON.parse(localStorage.getItem(setupKey()) || 'null');
   setup.values = saved ? sanitize(mode, saved, setup.lan) : defaults(mode, setup.lan);
+  const fields = fieldsFor(mode, setup.lan);
+  if (!preset) for (const f of fields) if (f.noSave) setup.values[f.k] = f.def; // her açılışta varsayılan (ör. bıçak modu kapalı); kopyalanan odada odanınki
   pregenTextures(getMap(setup.values.map), QUALITY); // seçili haritanın dokularını şimdiden hazırla
-  const save = () => localStorage.setItem(setupKey(), JSON.stringify(setup.values));
+  const save = () => { const v = { ...setup.values }; for (const f of fields) if (f.noSave) delete v[f.k]; localStorage.setItem(setupKey(), JSON.stringify(v)); };
   if (reset) save();
   const groups = new Map();
-  for (const f of fieldsFor(mode, setup.lan)) { if (!allowBots && f.g === 'Botlar') continue; if (!groups.has(f.g)) groups.set(f.g, []); groups.get(f.g).push(f); }
+  for (const f of fields) { if (!allowBots && f.g === 'Botlar') continue; if (!groups.has(f.g)) groups.set(f.g, []); groups.get(f.g).push(f); }
   const form = $('setupForm');
   form.innerHTML = '';
   for (const [g, fields] of groups) {
     const box = document.createElement('div'); box.className = 'fgroup';
     box.innerHTML = `<h4>${g.toUpperCase()}</h4>`;
+    // işaretlenebilir kart (Botlar): başlıktaki kutu kapalıysa kartın ayarları devre dışı
+    const ct = fields.find(f => f.ui === 'cardToggle');
+    if (ct && setup.lan) {
+      box.classList.add('checkable');
+      box.innerHTML = `<h4><label class="gcheck"><input type="checkbox" ${setup.values[ct.k] ? 'checked' : ''}><i></i>${g.toUpperCase()}</label><small>${setup.values[ct.k] ? 'Maça bot eklenir' : 'Bot yok'}</small></h4>`;
+      const cb = box.querySelector('input');
+      const sync = () => { box.classList.toggle('off', !setup.values[ct.k]); box.querySelector('h4 small').textContent = setup.values[ct.k] ? 'Maça bot eklenir' : 'Bot yok'; };
+      cb.addEventListener('change', () => { setup.values[ct.k] = cb.checked; save(); sync(); });
+      sync();
+    }
     for (const f of fields) {
+      if (f.ui === 'cardToggle') continue;
       const row = document.createElement('div'); row.className = 'frow';
       row.innerHTML = `<span>${f.l}</span>`;
+      if (f.dep) { row.dataset.dep = f.dep; row.classList.toggle('dep-off', !setup.values[f.dep]); }
+      if (f.offMaps) { row.dataset.offMaps = f.offMaps.join(','); row.classList.toggle('dep-off', f.offMaps.includes(setup.values.map)); }
       if (f.t === 'num' && f.ui === 'slider') {
         const sl = document.createElement('div'); sl.className = 'slider';
         sl.innerHTML = `<input type="range" min="${f.min}" max="${f.max}" step="${f.step}" value="${setup.values[f.k]}"><output>${fmtValue(f, setup.values[f.k])}</output>`;
@@ -706,14 +816,17 @@ function selectMode(mode, reset) {
       } else if (f.t === 'bool') {
         const tg = document.createElement('label'); tg.className = 'toggle';
         tg.innerHTML = `<input type="checkbox" ${setup.values[f.k] ? 'checked' : ''}><i></i>`;
-        tg.querySelector('input').addEventListener('change', e => { setup.values[f.k] = e.target.checked; save(); });
+        tg.querySelector('input').addEventListener('change', e => {
+          setup.values[f.k] = e.target.checked; save();
+          form.querySelectorAll(`[data-dep="${f.k}"]`).forEach(r => r.classList.toggle('dep-off', !e.target.checked));
+        });
         row.appendChild(tg);
       } else {
         const sg = document.createElement('div'); sg.className = 'seg small';
         sg.innerHTML = f.opts.map(o => `<button type="button" data-v="${o[0]}" class="${o[0] === setup.values[f.k] ? 'on' : ''}">${o[1]}</button>`).join('');
         sg.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
           setup.values[f.k] = b.dataset.v; save();
-          if (f.k === 'map') pregenTextures(getMap(b.dataset.v), QUALITY);
+          if (f.k === 'map') { pregenTextures(getMap(b.dataset.v), QUALITY); form.querySelectorAll('[data-off-maps]').forEach(r => r.classList.toggle('dep-off', r.dataset.offMaps.split(',').includes(b.dataset.v))); }
           sg.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
         }));
         row.appendChild(sg);
@@ -737,7 +850,7 @@ async function enterGame(msg) {
   if (!ws || ws.readyState !== 1) { $('status').textContent = 'Sunucuya bağlı değil. Sunucu açık mı?'; return; }
   audio.init();
   sendHello();
-  $('status').textContent = 'Harita hazırlanıyor…';
+  $('status').textContent = 'Harita hazırlanıyor…'; setupNotice('');
   init3D();
   lockPointer();
   send(msg);
@@ -775,16 +888,163 @@ $('btnControls').addEventListener('click', () => openModal('controlsModal'));
 $('pauseSettings').addEventListener('click', () => openModal('settingsModal'));
 $('pauseControls').addEventListener('click', () => openModal('controlsModal'));
 
+// ------------------------------------------------ Sohbet komutları: "/" yazınca öneri listesi (Tab / Enter tamamlar, ↑↓ seçer)
+// names: komut oyuncu adı alıyorsa 'one' (tek) ya da 'many' (birden çok) => adlar da önerilir
+const lowTR = s => String(s).toLocaleLowerCase('tr');
+const chatPrefs = { mute: false, just: new Set() }; // /mute ve /just (yalnız bu oyuncuda)
+// metnin başındaki oyuncu adını bul (en uzun eşleşen); { p, rest } ya da null
+function takeName(str) {
+  const s = str.trimStart(), ls = lowTR(s);
+  let best = null;
+  for (const p of roster) {
+    const n = lowTR(p.name);
+    if (ls.startsWith(n) && (ls.length === n.length || /\s/.test(ls[n.length])) && (!best || n.length > best.name.length)) best = p;
+  }
+  return best ? { p: best, rest: s.slice(best.name.length).trim() } : null;
+}
+const sys = t => hud.chatSystem(t);
+const CHAT_CMDS = [
+  { cmd: '/tell', args: '<oyuncu> <mesaj>', desc: 'Oyuncuya özel mesaj', names: 'one', run(a) {
+    const r = takeName(a);
+    if (!a.trim()) return sys('Kullanım: /tell <oyuncu> <mesaj>');
+    if (!r) return sys(`Oyuncu bulunamadı: ${a.split(/\s+/)[0]}`);
+    if (!r.rest) return sys('Mesaj boş — kullanım: /tell <oyuncu> <mesaj>');
+    send({ type: 'tell', to: r.p.id, text: r.rest });
+  } },
+  { cmd: '/changeteam', desc: 'Karşı takıma geçer', run() {
+    if (isFFA()) return sys('Herkes tek modunda takım yok');
+    if (teamsLocked()) return sys(lockTeams === 'inmatch' ? 'Takımlar maç sırasında kilitli' : 'Takım değiştirme sunucu tarafından kilitli');
+    send({ type: 'team', team: me.team === 'A' ? 'B' : 'A' });
+  } },
+  { cmd: '/mute', desc: 'Yeni mesajlarda sohbet kutusu açılmaz', run() {
+    chatPrefs.mute = true; sys('Sohbet sessize alındı: mesajlar yine kaydedilir ama kutu yeni mesajda açılmaz. Açmak için /unmute');
+  } },
+  { cmd: '/unmute', desc: 'Sohbet sessizini kaldırır', run() { chatPrefs.mute = false; sys('Sohbet sessizi kaldırıldı'); } },
+  { cmd: '/just', args: '<oyuncu> [oyuncu...]', desc: 'Kutu yalnız bu oyuncular yazınca açılır', names: 'many', run(a) {
+    let rest = a.trim(); const added = [], bad = [];
+    while (rest) {
+      const r = takeName(rest);
+      if (!r) { const w = rest.split(/\s+/)[0]; bad.push(w); rest = rest.slice(w.length).trim(); continue; }
+      chatPrefs.just.add(r.p.id); added.push(r.p.name); rest = r.rest;
+    }
+    if (!added.length && !bad.length) return sys('Kullanım: /just <oyuncu> [oyuncu...]');
+    if (bad.length) sys(`Bulunamadı: ${bad.join(', ')}`);
+    if (added.length) sys(`Sohbet kutusu yalnız şu oyuncular yazınca açılır: ${roster.filter(p => chatPrefs.just.has(p.id)).map(p => p.name).join(', ')} — iptal: /justcancel`);
+  } },
+  { cmd: '/justcancel', desc: '/just ayarını iptal eder', run() { chatPrefs.just.clear(); sys('Sohbet kutusu yine herkesin mesajında açılır'); } },
+  { cmd: '/copyroom', desc: 'Oyundan çıkar ve bu odanın ayarlarıyla yeni bir oda kurar.', run() {
+    if (!roomInfo) return;
+    sessionStorage.setItem('sz_copyroom', JSON.stringify({ mode: roomInfo.settings.mode, settings: roomInfo.settings, name: roomInfo.name, private: !!roomInfo.priv }));
+    joined = false; location.reload(); // sayfa yenilenince oda kurma menüsü bu odanın ayarlarıyla açılır
+  } },
+  { cmd: '/makehost', args: '<oyuncu>', desc: 'Oda yöneticiliğini devreder (yalnız host)', names: 'one', run(a) {
+    if (round.host !== me.id) return sys('Bu komutu yalnız oda yöneticisi (host) kullanabilir');
+    const r = takeName(a);
+    if (!r) return sys(a.trim() ? `Oyuncu bulunamadı: ${a.trim()}` : 'Kullanım: /makehost <oyuncu>');
+    send({ type: 'makehost', to: r.p.id });
+  } },
+  { cmd: '/preset', args: '[low|med|hi]', desc: 'Grafik ayarını gösterir / değiştirir', opts: [['low', 'Düşük grafik'], ['med', 'Orta grafik'], ['hi', 'Yüksek grafik']], run(a) {
+    if (!a.trim()) return sys(`Grafik ayarı: ${QLABEL[QUALITY]} (${{ low: 'low', mid: 'med', high: 'hi' }[QUALITY]}) — değiştirmek için /preset low|med|hi`); // tek başına: mevcut ayar
+    const q = { low: 'low', med: 'mid', mid: 'mid', hi: 'high', high: 'high' }[a.trim().toLowerCase()];
+    if (!q) return sys('Kullanım: /preset low|med|hi');
+    if (q === QUALITY) return sys(`Grafik ayarı zaten ${QLABEL[q]}`);
+    setGfx(q, false); sys(`Grafik ayarı: ${QLABEL[q]}`);
+  } },
+  { cmd: '/clear', desc: 'Sohbet kutunu temizler (yalnız sende)', run() { hud.clearChat(); } },
+];
+// gelen mesaj sohbet kutusunu açsın mı (/mute, /just)
+function chatPops(fromId) {
+  if (fromId === me.id) return true;
+  if (chatPrefs.mute) return false;
+  return !chatPrefs.just.size || chatPrefs.just.has(fromId);
+}
+const chatSug = { list: [], sel: 0 };
+function runChatCommand(t) {
+  const name = t.split(/\s+/)[0].toLowerCase();
+  const c = CHAT_CMDS.find(x => x.cmd === name);
+  if (c) c.run(t.slice(name.length)); else { sys(`Bilinmeyen komut: ${name}`); audio.ui('deny'); }
+}
+// öneriler: { label, hint, desc, value (tamamlanınca kutuya yazılacak metin), enter (Enter tamamlasın mı) }
+function updateChatSug() {
+  const v = $('chatInput').value;
+  let list = [];
+  const m = v.startsWith('/') ? v.match(/^(\/\S*)(\s+)?([\s\S]*)$/) : null;
+  if (m && !m[2]) {
+    const w = m[1].toLowerCase();
+    // parametresi isteğe bağlı komut (/preset) tam yazılmışsa Enter onu çalıştırır
+    list = CHAT_CMDS.filter(c => c.cmd.startsWith(w)).map(c => ({ label: c.cmd, hint: c.args || '', desc: c.desc, value: c.cmd + (c.args ? ' ' : ''), enter: !(c.opts && c.cmd === w) }));
+  } else if (m) {
+    // parametre önerisi: sıradaki parametre oyuncu adıysa oyuncular listelenir, değilse parametrenin ipucu gösterilir
+    const c = CHAT_CMDS.find(x => x.cmd === m[1].toLowerCase()), rest = m[3];
+    const info = (label, desc) => [{ label, hint: '', desc, value: v, enter: false, info: true }]; // seçilemez bilgi satırı
+    if (c && c.names && (c.names === 'many' || !/\s/.test(rest))) {
+      const i = c.names === 'many' ? rest.lastIndexOf(' ') + 1 : 0, before = rest.slice(0, i), pre = lowTR(rest.slice(i));
+      const others = roster.filter(p => p.id !== me.id && !p.bot);
+      list = others.filter(p => lowTR(p.name).startsWith(pre))
+        .map(p => ({ label: p.name, hint: '', desc: isFFA() ? 'oyuncu' : (TEAMS[p.team]?.name || ''), value: `${c.cmd} ${before}${p.name} `, enter: pre.length > 0 && lowTR(p.name) !== pre })); // ad tam yazılmışsa Enter çalıştırır
+      if (!list.length) list = info('<oyuncu>', !others.length ? 'Odada başka oyuncu yok' : 'Bu adla başlayan oyuncu yok');
+    } else if (c && c.opts && !/\s/.test(rest)) { // seçenekli parametre (/preset)
+      const pre = rest.toLowerCase();
+      list = c.opts.filter(([o]) => o.startsWith(pre)).map(([o, d]) => ({ label: o, hint: '', desc: d, value: `${c.cmd} ${o}`, enter: pre.length > 0 && o !== pre })); // boşken Enter mevcut ayarı gösterir
+      if (!list.length) list = info(c.args, 'Geçersiz seçenek');
+    } else if (c && c.args && c.names === 'one') {
+      const r = takeName(rest); // /tell <oyuncu> <mesaj>: ad yazıldı, sıradaki parametre
+      const nxt = c.args.split(' ').slice(1).join(' ');
+      if (r && nxt && !r.rest) list = info(nxt, 'Mesajını yaz, Enter ile gönder');
+    }
+  }
+  const key = l => l.map(x => x.value).join('|');
+  if (key(list) !== key(chatSug.list)) chatSug.sel = 0;
+  chatSug.list = list; renderChatSug();
+}
+function renderChatSug() {
+  const el = $('chatSuggest');
+  el.classList.toggle('hidden', !chatSug.list.length);
+  el.innerHTML = chatSug.list.map((c, i) => `<div class="${c.info ? 'info' : i === chatSug.sel ? 'on' : ''}"><b>${esc(c.label)}</b>${c.hint ? `<i>${esc(c.hint)}</i>` : ''}<span>${esc(c.desc)}</span></div>`).join('');
+  // en çok 5 öneri görünür, fazlası kaydırılır; seçili öneri görünür alanda tutulur
+  const rows = [...el.children];
+  el.style.maxHeight = rows.length > 5 ? rows.slice(0, 5).reduce((h, r) => h + r.offsetHeight, 0) + 2 + 'px' : '';
+  if (rows[chatSug.sel]) rows[chatSug.sel].scrollIntoView({ block: 'nearest' });
+  // öneriler açıkken sohbetteki son mesajlar listenin üstüne çıkar
+  $('hud').style.setProperty('--sugH', chatSug.list.length ? el.offsetHeight + 6 + 'px' : '0px');
+}
+function completeChatSug() {
+  const c = chatSug.list[chatSug.sel]; if (!c) return;
+  $('chatInput').value = c.value; updateChatSug();
+}
+$('chatInput').addEventListener('input', updateChatSug);
+// önerilere fareyle tıklanınca seçilen öneri sohbet satırına yazılır
+$('chatSuggest').addEventListener('mousedown', e => {
+  const row = e.target.closest('#chatSuggest > div'); if (!row) return;
+  e.preventDefault(); // odak sohbet satırında kalsın
+  chatSug.sel = [...$('chatSuggest').children].indexOf(row);
+  completeChatSug(); $('chatInput').focus();
+});
+
 // ------------------------------------------------ Girdi
 addEventListener('keydown', e => {
   if (ui === 'chat') {
-    if (e.code === 'Enter') { const t = $('chatInput').value.trim(); if (t) send({ type: 'chat', text: t }); $('chatInput').value = ''; closeUI(); }
-    else if (e.code === 'Escape') { e.preventDefault(); $('chatInput').value = ''; $('chatInput').blur(); closeUI(false); hud.notice('Oyuna dönmek için ekrana tıkla'); }
+    const sug = chatSug.list.length > 0;
+    if (e.code === 'Enter') {
+      const t = $('chatInput').value.trim();
+      // öneri seçiliyken ve yazılan henüz tam komut değilken Enter: seçili komut kutuya yazılır (gönderilmez)
+      const it = sug && chatSug.list[chatSug.sel];
+      if (it && it.enter && $('chatInput').value !== it.value) { e.preventDefault(); completeChatSug(); return; }
+      if (t.startsWith('/')) runChatCommand(t); // komutlar kimseye gönderilmez
+      else if (t) send({ type: 'chat', text: t });
+      $('chatInput').value = ''; updateChatSug(); closeUI();
+    }
+    else if (e.code === 'Tab') { e.preventDefault(); if (sug) completeChatSug(); }
+    else if (sug && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) {
+      e.preventDefault();
+      const n = chatSug.list.length; chatSug.sel = (chatSug.sel + (e.code === 'ArrowUp' ? -1 : 1) + n) % n; renderChatSug();
+    }
+    else if (e.code === 'Escape') { e.preventDefault(); $('chatInput').value = ''; updateChatSug(); $('chatInput').blur(); closeUI(false); }
     return;
   }
   if (!joined) return;
   if (e.code === 'Tab') { e.preventDefault(); hud.scoreboard(true, roster, me.id, MAP.name, isFFA()); return; }
-  if (e.code === 'KeyM') { if (isFFA() || lockTeams) return; if (ui === 'team') closeUI(); else if (!ui || ui === 'pause') openUI('team'); return; }
+  if (e.code === 'KeyM') { if (isFFA() || teamsLocked()) return; if (ui === 'team') closeUI(); else if (!ui || ui === 'pause') openUI('team'); return; }
   if (e.code === 'Escape' && (ui === 'buy' || ui === 'team')) { closeUI(); return; }
   if (e.code === 'Escape' && ui === 'pause') { // menüdeyken Esc: açık pencere varsa onu, yoksa menüyü kapat
     const modal = [...document.querySelectorAll('.modal')].find(m => !m.classList.contains('hidden'));
@@ -794,7 +1054,7 @@ addEventListener('keydown', e => {
   }
   if (ui) return;
   if ((e.code === 'KeyT' || e.code === 'Enter') && locked) {
-    e.preventDefault(); ui = 'chat'; $('chatInput').classList.remove('hidden');
+    e.preventDefault(); ui = 'chat'; $('chatInput').classList.remove('hidden'); $('hud').classList.add('chatting');
     document.exitPointerLock(); setTimeout(() => $('chatInput').focus(), 0); return;
   }
   if (e.ctrlKey || e.code === 'Space' || e.code.startsWith('Control') || e.code.startsWith('Alt')) e.preventDefault();
@@ -855,16 +1115,40 @@ addEventListener('beforeunload', e => { if (joined) { e.preventDefault(); e.retu
 
 document.querySelectorAll('.tbtn').forEach(b => b.addEventListener('click', () => { send({ type: 'team', team: b.dataset.team }); closeUI(); }));
 $('resumeBtn').addEventListener('click', () => { showMenu(false); ui = null; lockPointer(); });
-$('teamBtn').addEventListener('click', () => { if (isFFA() || lockTeams) return; showMenu(false); openUI('team'); });
-// sunucu takım kilidi: M ekranı açılmaz, Esc menüsündeki buton tıklanamaz
+$('teamBtn').addEventListener('click', () => { if (isFFA() || teamsLocked()) return; showMenu(false); openUI('team'); });
+// sunucu takım kilidi: false | 'inmatch' (yalnız bekleme etabında açık) | true
+// kilitliyken M ekranı açılmaz, Esc menüsündeki buton tıklanamaz
 let lockTeams = false;
-function setLockTeams(v) {
-  lockTeams = v;
+function teamsLocked() { return lockTeams === true || (lockTeams === 'inmatch' && round.phase !== 'warmup'); }
+function setLockTeams(v) { lockTeams = v === 'inmatch' ? 'inmatch' : !!v; refreshTeamLock(); }
+function refreshTeamLock() {
+  const v = teamsLocked();
   $('teamBtn').disabled = v;
-  $('teamBtn').title = v ? 'Sunucu takım değiştirmeyi kilitledi' : '';
+  $('teamBtn').title = v ? (lockTeams === 'inmatch' ? 'Takımlar maç sırasında kilitli' : 'Sunucu takım değiştirmeyi kilitledi') : '';
   if (v && ui === 'team') closeUI();
 }
 $('teamBtn').style.display = '';
+// Başlat kartı (host başlatmalı odalar): bekleme etabında ve maç sonunda görünür
+function startState() {
+  if (!joined || !round.hostStart || (round.phase !== 'warmup' && round.phase !== 'over') || round.countdown) return null;
+  if (round.host !== me.id) return 'wait';
+  return round.canStart ? 'ready' : 'need';
+}
+function updateStartCard() {
+  const st = startState();
+  // duraklatma menüsü açıkken kart menünün içinde, butonların altında durur (fare serbest: tıklanabilir)
+  const el = $('startCard'), inMenu = !$('menu').classList.contains('hidden'), host = inMenu ? $('pPause') : document.body;
+  if (el.parentElement !== host) host.appendChild(el);
+  el.classList.toggle('inmenu', inMenu);
+  if (!st || (me.alive && scopeVis())) return hud.startCard(null);
+  // katılanlar: yeterli oyuncu yoksa şu an / gereken en az, varsa şu an / en çok oyuncu
+  const n = roster.length, max = (roomInfo && roomInfo.settings.maxPlayers) || 16;
+  if (st === 'wait') return hud.startCard({ host: false, sub: round.canStart ? `Host'un oyunu başlatması bekleniyor: ${n}/${max}`
+    : n >= 2 ? 'Oyuncular bekleniyor: her takımda en az 1 oyuncu gerekli' : `Oyuncular bekleniyor: ${n}/2` }); // takımlı modda 2 kişi aynı takımdaysa
+  hud.startCard({ host: true, ready: st === 'ready',
+    sub: st === 'ready' ? (round.phase === 'over' ? 'Sıradaki maç için bas' : 'Maçı başlatmak için bas') : isFFA() ? 'En az 2 oyuncu gerekli' : 'Her takımda en az 1 oyuncu gerekli' });
+}
+$('startBtn').addEventListener('click', () => { if (startState() === 'ready') send({ type: 'start' }); });
 $('leaveBtn').addEventListener('click', () => { joined = false; location.reload(); });
 
 function bindSetting(id, key, fmt, apply) {
@@ -876,7 +1160,7 @@ function bindSetting(id, key, fmt, apply) {
 bindSetting('sens', 'sens', v => v.toFixed(2));
 bindSetting('fov', 'fov', v => v + '°', () => camera && updateFov());
 bindSetting('vol', 'vol', v => Math.round(v * 100) + '%', () => audio.setVolume(settings.vol));
-bindSetting('gfx', 'gfx', v => v, () => { settings.gfxChosen = true; saveSettings(); hud.notice('Grafik ayarı sayfa yenilenince uygulanır'); });
+bindSetting('gfx', 'gfx', v => v, () => setGfx(settings.gfx, false)); // anında uygulanır
 // Çözünürlük: pencere çözünürlüğünün yüzdesi; 'auto' => FPS'e göre dinamik
 bindSetting('res', 'res', v => v, () => {
   if (!renderer) return;
@@ -884,6 +1168,7 @@ bindSetting('res', 'res', v => v, () => {
   renderer.setPixelRatio(pixelScale); renderer.setSize(innerWidth, innerHeight, false);
 });
 $('addr').textContent = location.host;
+$('verTag').textContent = 'v' + VERSION; // ana menü sağ alt: sürüm
 $('nameInput').value = settings.name || '';
 
 // ------------------------------------------------ Hareket
@@ -903,7 +1188,7 @@ function updateMovement(dt) {
   const w = curW();
   const sprint = active && (keys.has('ShiftLeft') || keys.has('ShiftRight')) && wst.adsK < 0.3;
   let max = me.crouch ? PLAYER.crouchSpeed : sprint ? PLAYER.run : PLAYER.walk;
-  max *= w.speed;
+  max *= w.speed * speedMul();
   if (w.ads) max *= 1 - (1 - w.ads.speed) * wst.adsK;
   const sy = Math.sin(me.yaw), cy = Math.cos(me.yaw);
   let wx = -sy * f + cy * s, wz = -cy * f - sy * s;
@@ -933,8 +1218,8 @@ function updateMovement(dt) {
   if (me.onGround && !wasGround && fallV < -5) audio.ui('jumpland');
   if (me.onGround) fallV = 0;
   wasGround = me.onGround;
-  const sp = hSpeed();
-  if (me.onGround && sp > 3.0) { stepT -= dt; if (stepT <= 0) { const run = sp > 4.6; audio.step(null, run ? 0.24 : 0.1); stepT = run ? 0.33 : 0.42; } } else stepT = 0.1;
+  const sp = normSpeed();
+  if (me.onGround && sp > 3.45) { stepT -= dt; if (stepT <= 0) { const run = sp > 6.6; audio.step(null, run ? 0.24 : 0.1); stepT = run ? 0.33 : 0.42; } } else stepT = 0.1;
 }
 
 function sendState(force) {
@@ -942,7 +1227,7 @@ function sendState(force) {
   if (!force && t - lastSend < 33) return;
   lastSend = t;
   if (!me.alive) return;
-  send({ type: 'st', x: +me.pos.x.toFixed(3), y: +me.pos.y.toFixed(3), z: +me.pos.z.toFixed(3), yaw: +me.yaw.toFixed(3), pitch: +me.pitch.toFixed(3), c: me.crouch ? 1 : 0, w: me.cur });
+  send({ type: 'st', t: Math.round(serverNow()), x: +me.pos.x.toFixed(3), y: +me.pos.y.toFixed(3), z: +me.pos.z.toFixed(3), yaw: +me.yaw.toFixed(3), pitch: +me.pitch.toFixed(3), c: me.crouch ? 1 : 0, w: me.cur });
 }
 
 // ------------------------------------------------ Kamera
@@ -989,12 +1274,14 @@ function updateCamera(dt) {
       spec.pos.set(me.pos.x, me.pos.y + 1.6, me.pos.z);
       spec.init = true;
     }
-    orbitCamera(dt, _v1.set(me.pos.x, me.pos.y + 0.6, me.pos.z), null, 0);
+    const cy = myCorpse && myCorpse.root.parent ? myCorpse.root.position.y : me.pos.y; // ceset yere düşmüş olabilir
+    orbitCamera(dt, _v1.set(me.pos.x, cy + 0.6, me.pos.z), null, 0);
     let left = null;
     if (me.respawnTotal) left = Math.max(0, me.respawnTotal - since / 1000);
-    const sub = me.respawnTotal ? 'Fare: kamerayı döndür · Tekerlek: yakınlaştır'
+    const sub = me.spectator ? 'Maç sürüyor — bekleme etabında doğacaksın'
+      : me.respawnTotal ? 'Fare: kamerayı döndür · Tekerlek: yakınlaştır'
       : (list.length ? 'Birazdan takım arkadaşlarını izleyeceksin · ' : '') + 'Sonraki rauntta doğacaksın';
-    hud.death(me.deathText || 'Öldün', sub, left, me.respawnTotal);
+    hud.death(me.spectator ? 'İzleyicisin' : me.deathText || 'Öldün', sub, left, me.respawnTotal);
     return;
   }
   // Yumuşak takip kamerası: oyuncunun hareket yönüne göre arkasına süzülür, fareyle döndürülebilir
@@ -1106,8 +1393,10 @@ function loop() {
   requestAnimationFrame(loop);
   const t = performance.now();
   let dt = (t - last) / 1000; last = t;
+  const realDt = Math.min(1, dt);
   if (dt > 0.05) dt = 0.05;
-  if (!joined) return;
+  if (!joined) { $('resumeCard').classList.add('hidden'); return; }
+  $('resumeCard').classList.toggle('hidden', locked || !!ui); // oyuna dönmek için tıkla
   if (pendingScale) { pixelScale = pendingScale; pendingScale = 0; renderer.setPixelRatio(pixelScale); renderer.setSize(innerWidth, innerHeight, false); }
 
   updateMovement(dt);
@@ -1115,7 +1404,7 @@ function loop() {
   sendState(false);
   updateFov();
 
-  const rt = serverNow() - INTERP;
+  const rt = advanceRenderT(realDt);
   const radarOthers = [];
   const smokeList = fx.activeSmokes();
   for (const r of remotes.values()) {
@@ -1132,12 +1421,13 @@ function loop() {
     r.char.setWeapon(s.w);
     r.char.setProtected(s.alive && s.prot, t);
     const behindSmoke = smokeList.length && smokeBlocks(smokeList, [camera.position.x, camera.position.y, camera.position.z], [s.x, s.y + 1.3, s.z]);
-    r.char.setOutline(!isFFA() && s.alive && isEnemy(r) && !behindSmoke, camera.position.distanceTo(r.char.root.position));
+    // bekleme etabında kırmızı dış hat yok
+    r.char.setOutline(!isFFA() && round.phase !== 'warmup' && s.alive && isEnemy(r) && !behindSmoke, camera.position.distanceTo(r.char.root.position));
     if (r.char.tag) r.char.tag.visible = s.alive && !behindSmoke;
     r.char.update(dt, { x: s.x, y: s.y, z: s.z, yaw: s.yaw, pitch: s.pitch, crouch: !!s.c, alive: s.alive, speed: r.speed, onGround: Math.abs(vy) < 0.6 });
-    if (s.alive && r.speed > 3.0 && Math.abs(vy) < 0.6) {
+    if (s.alive && r.speed / speedMul() > 3.45 && Math.abs(vy) < 0.6) {
       r.stepT -= dt;
-      if (r.stepT <= 0) { const run = r.speed > 4.6; audio.step({ x: s.x, y: s.y + 0.1, z: s.z }, run ? 0.6 : 0.28); r.stepT = run ? 0.33 : 0.42; }
+      if (r.stepT <= 0) { const run = r.speed / speedMul() > 6.6; audio.step({ x: s.x, y: s.y + 0.1, z: s.z }, run ? 0.6 : 0.28); r.stepT = run ? 0.33 : 0.42; }
     }
     const enemy = isEnemy(r);
     // Kaos'ta "Haritada konumları göster" açıksa herkes takım renginde canlı görünür
@@ -1155,13 +1445,14 @@ function loop() {
   const w = curW();
   const rk = reloading() ? (t - wst.reloadStart) / (wst.reloadEnd - wst.reloadStart) : null;
   vm.setWeapon(me.cur);
-  vm.update({ dt, speed: hSpeed(), onGround: me.onGround, mouseDX, mouseDY, reloading: rk, scoped: scoped(), crouch: me.crouch, ads: w.ads && !w.ads.scope ? wst.adsK : 0 });
+  vm.update({ dt, speed: normSpeed(), onGround: me.onGround, mouseDX, mouseDY, reloading: rk, scoped: scopeVis(), crouch: me.crouch, ads: w.ads && !w.ads.scope ? wst.adsK : 0 });
   mouseDX = mouseDY = 0;
   fx.update(dt);
+  if (world && world.lamps) world.lamps.update(camera.position, dt); // gece: gerçek lamba ışıkları en yakın lambalara
   spikeView.update(spike, dt, serverNow());
 
   hud.vitals(me.hp, me.armor, me.alive ? (me.protectUntil - serverNow()) / 1000 : 0, maxHp());
-  hud.hotbar(me, { nade: gearLeft('nade'), heal: gearLeft('heal'), smoke: gearLeft('smoke') });
+  hud.hotbar(me, { nade: gearLeft('nade'), heal: gearLeft('heal'), smoke: gearLeft('smoke') }, id => id === 'nade' ? knifeOnly() : !GEAR[id] && !owns(id));
   fx.updateSmokes(dt);
   updateNades(rt, dt);
   hud.updatePops(dt, projectToScreen);
@@ -1172,11 +1463,12 @@ function loop() {
   const leader = roster.filter(p => p.id !== me.id).sort((a, b) => b.k - a.k)[0];
   hud.round(round, serverNow(), { myTeam: me.team, ffa: isFFA(), myKills: mine ? mine.k : 0, leader, spike });
   updateSpikeHud();
-  const sp = spreadFor(w, { speed: hSpeed(), onGround: me.onGround, crouch: me.crouch, ads: adsForSpread(w), bloom: wst.bloom }, dynCross());
+  updateStartCard();
+  const sp = spreadFor(w, { speed: normSpeed(), onGround: me.onGround, crouch: me.crouch, ads: adsForSpread(w), bloom: wst.bloom }, dynCross());
   const px = sp / Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * (innerHeight / 2);
   hud.crosshair(px, w.melee);
-  hud.scope(me.alive && scoped());
-  $('crosshair').classList.toggle('hidden', !me.alive || scoped()); // izlerken ve dürbünde nişangah yok
+  hud.scope(me.alive && scopeVis());
+  $('crosshair').classList.toggle('hidden', !me.alive || scopeVis()); // izlerken ve dürbünde nişangah yok
   const showSpike = spike && spike.pos && (spike.state === 'planted' || (spike.state === 'dropped' && me.team === round.atk));
   const flip = !isDM() && round.phase !== 'warmup' ? me.team !== round.atk : me.team === 'B';
   radar.draw(me.alive ? { x: me.pos.x, z: me.pos.z, yaw: me.yaw } : null, radarOthers, flip,
@@ -1184,7 +1476,7 @@ function loop() {
 
   renderer.clear();
   renderer.render(scene, camera);
-  if (me.alive && !scoped()) vm.render(renderer);
+  if (me.alive && !scopeVis()) vm.render(renderer);
 
   fpsAcc += dt; fpsN++;
   if (settings.res === 'auto' && t - fpsT > 1500) {

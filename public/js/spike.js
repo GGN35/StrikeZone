@@ -18,6 +18,7 @@ export class SpikeView {
     this.glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture(), color: 0xff3020, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true }));
     this.glow.scale.set(0.8, 0.8, 1); this.glow.position.y = 0.42; g.add(this.glow);
     g.traverse(o => { if (o.isMesh) o.castShadow = true; });
+    g.scale.setScalar(1.3); // biraz büyük: uzaktan da seçilsin
     g.visible = false; scene.add(g);
     this.g = g; this.nextBeep = 0; this.blink = 0;
     // patlama
@@ -79,7 +80,10 @@ function letterTexture(letter) {
   return t;
 }
 
+// alan işaretleri tek grupta (alanlar yeniden seçilince kaldırılıp yeniden eklenir)
 export function addSiteMarkers(scene, MAP) {
+  const root = new THREE.Group(); scene.add(root);
+  scene = root;
   for (const s of MAP.sites) {
     // zemin harfi
     const m = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.2), new THREE.MeshBasicMaterial({ map: letterTexture(s.id), transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }));
@@ -93,4 +97,5 @@ export function addSiteMarkers(scene, MAP) {
       st.rotation.x = -Math.PI / 2; st.position.set(x, 0.012, z); scene.add(st);
     }
   }
+  return root;
 }

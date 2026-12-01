@@ -1,8 +1,9 @@
 // StrikeZone - hareket/çarpışma ve ışın testleri (sunucu + istemci ortak)
 
 export const PLAYER = {
-  radius: 0.32, height: 1.8, crouchHeight: 1.25, eye: 1.62, crouchEye: 1.12, step: 0.55,
-  run: 8.06, walk: 5.2, crouchSpeed: 2.5, jump: 6.9, gravity: 18,
+  // göz hizası büyütülmüş modelin gözleriyle aynı (1.87 m; eğilince model 0.386 m iner); boy, göz kamerası tavana girmesin diye biraz üstünde
+  radius: 0.32, height: 2.0, crouchHeight: 1.6, eye: 1.87, crouchEye: 1.49, step: 0.55,
+  run: 8.8, walk: 6.0, crouchSpeed: 2.9, jump: 6.9, gravity: 18,
 };
 
 const EPS = 1e-4;
@@ -100,7 +101,8 @@ function raySphere(o, d, c, r) {
 
 // Vuruş kutuları blok karakterle aynı ölçüde (boy ≈ 2.02 m): kafa merkezi, kalça ve omuz yüksekliği.
 // Eğilince kalça (ve üstündeki her şey) crouchDrop kadar iner. Erkek ve kız aynı ölçüde.
-export const HIT = { head: 1.73, headR: 0.25, hip: 0.74, chest: 1.48, crouchDrop: 0.35, bodyHalf: 0.28, legHalf: 0.25 };
+// karakter modeline göre (v0.13.27'de modelle birlikte %5 büyütüldü)
+export const HIT = { head: 1.911, headR: 0.276, hip: 0.816, chest: 1.632, crouchDrop: 0.386, bodyHalf: 0.309, legHalf: 0.276 }; // model ölçüsünde (x1.157625)
 export function hitboxes(x, y, z, crouch) {
   const d = crouch ? HIT.crouchDrop : 0, hip = y + HIT.hip - d;
   return {

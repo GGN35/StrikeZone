@@ -35,10 +35,12 @@ export const hud = {
   },
 
   // cd: {nade: kalan sn, heal: kalan sn}
-  hotbar(me, cd) {
+  // locked(id): kilitli yuva (bıçak maçında silahlar ve bomba) gri + kilit
+  hotbar(me, cd, locked) {
     if (!this.hb) return;
     for (const el of this.hb) {
       const id = el.dataset.id;
+      setClass(el, 'locked', locked && locked(id));
       if (GEAR[id]) {
         const left = Math.max(0, cd[id] || 0), tot = GEAR[id].cd;
         const key = 'cd' + id, v = left > 0 ? Math.ceil(left) : 0;
@@ -97,7 +99,7 @@ export const hud = {
   // Kaos: üstte iki takımın oyuncuları ve öldürme/ölümleri
   dmBoard(show, roster, myId, ffa) {
     setClass($('dmBoard'), 'hidden', !show);
-    if (!show) return;
+    if (!show) { if (this.dmBottom) { this.dmBottom = 0; cache.delete('dmSize'); cache.delete('dmL'); cache.delete('dmR'); this.applyNotice(); } return; }
     const sort = (a, b) => b.k - a.k || a.d - b.d;
     const lead = roster.slice().sort(sort)[0];
     const row = p => `<div class="dmr ${p.id === myId ? 'me' : ''} ${p.alive ? '' : 'dead'}" style="--tc:${TEAMS[p.team]?.css || '#ff6a5a'}">` +
@@ -122,8 +124,11 @@ export const hud = {
       L = col(left); R = col(right);
     }
     setClass($('dmTop'), 'hidden', !ffa);
-    if (cache.get('dmL') !== L) { cache.set('dmL', L); $('dmLeft').innerHTML = L; }
-    if (cache.get('dmR') !== R) { cache.set('dmR', R); $('dmRight').innerHTML = R; }
+    let moved = false;
+    if (cache.get('dmL') !== L) { cache.set('dmL', L); $('dmLeft').innerHTML = L; moved = true; }
+    if (cache.get('dmR') !== R) { cache.set('dmR', R); $('dmRight').innerHTML = R; moved = true; }
+    const key = 'dm' + innerWidth + 'x' + innerHeight;
+    if (moved || cache.get('dmSize') !== key) { cache.set('dmSize', key); const b = $('dmBoard'); this.dmBottom = b.offsetTop + b.offsetHeight; this.applyNotice(); }
   },
 
   weapon(me, reloadK) {
@@ -158,7 +163,7 @@ export const hud = {
         setText('aliveA', TEAMS[flip ? 'B' : 'A'].name); setText('aliveB', TEAMS[flip ? 'A' : 'B'].name);
         setClass(la, 'a', !flip); setClass(la, 'b', flip); setClass(lb, 'b', !flip); setClass(lb, 'a', flip);
       }
-      setText('phaseLabel', r.phase === 'over' ? 'MAÇ SONU' : `KAOS · ${r.killLimit ? r.killLimit + ' öldürme' : 'sınırsız'}`);
+      setText('phaseLabel', r.phase === 'over' ? 'MAÇ SONU' : r.phase === 'warmup' ? (r.countdown ? 'BAŞLIYOR' : 'BEKLEME') : `KAOS · ${r.killLimit ? r.killLimit + ' öldürme' : 'sınırsız'}`);
       setText('roleTag', '');
     } else {
       const flip = ctx.myTeam === 'B';
@@ -168,7 +173,7 @@ export const hud = {
       setText('aliveB', `${flip ? r.aliveA : r.aliveB} hayatta`);
       setClass(la, 'a', !flip); setClass(la, 'b', flip); setClass(lb, 'b', !flip); setClass(lb, 'a', flip);
       const planted = ctx.spike && ctx.spike.state === 'planted';
-      const labels = { warmup: 'ISINMA', buy: 'SATIN ALMA', live: planted ? 'SPIKE KURULU' : `RAUNT ${r.round}`, end: 'RAUNT SONU', over: 'MAÇ SONU' };
+      const labels = { warmup: r.hostStart ? (r.countdown ? 'BAŞLIYOR' : 'BEKLEME') : 'ISINMA', buy: 'SATIN ALMA', live: planted ? 'SPIKE KURULU' : `RAUNT ${r.round}`, end: 'RAUNT SONU', over: 'MAÇ SONU' };
       setText('phaseLabel', labels[r.phase] || '');
       const role = r.phase === 'warmup' ? '' : ctx.myTeam === r.atk ? 'SALDIRI' : 'SAVUNMA';
       setText('roleTag', role);
@@ -186,7 +191,13 @@ export const hud = {
     if (cache.get('noticeKey') === key) return;
     cache.set('noticeKey', key);
     const el = $('spikeInfo');
-    $('notice').style.top = c ? (el.offsetTop + el.offsetHeight + 12) + 'px' : '';
+    this.spikeBottom = c ? el.offsetTop + el.offsetHeight : 0;
+    this.applyNotice();
+  },
+  // sistem bildirimleri: Spike kartı varsa onun, Kaos'ta skor tablosunun altında
+  applyNotice() {
+    const b = Math.max(this.spikeBottom || 0, this.dmBottom || 0);
+    $('notice').style.top = b ? (b + 12) + 'px' : '';
   },
 
   spikeInfo(c) {
@@ -268,13 +279,36 @@ export const hud = {
     while ($('killfeed').children.length > 6) $('killfeed').firstChild.remove();
   },
 
-  chat(name, team, text) {
+  chat(name, team, text, pop = true) {
     const d = document.createElement('div');
     d.innerHTML = `<span class="${team === 'A' ? 'ta' : 'tb'}">${esc(name)}:</span> ${esc(text)}`;
-    $('chatLog').appendChild(d);
-    setTimeout(() => d.remove(), 9000);
-    while ($('chatLog').children.length > 7) $('chatLog').firstChild.remove();
+    // mesajlar kalır (yalnız raunt sonunda ve /clear ile silinir); kutu sabit boyutlu, en yeni mesaj altta görünür
+    this.chatAdd(d, pop);
   },
+  // özel mesaj (/tell): mor
+  chatTell(label, text, pop = true) {
+    const d = document.createElement('div'); d.className = 'tell';
+    d.innerHTML = `<span class="tl">${esc(label)}:</span> ${esc(text)}`;
+    this.chatAdd(d, pop);
+  },
+  // komut çıktıları sohbete (yalnız bu oyuncuda) gri satır olarak düşer
+  chatSystem(text, pop = true) {
+    const d = document.createElement('div'); d.className = 'sys'; d.textContent = text;
+    this.chatAdd(d, pop);
+  },
+  chatAdd(d, pop = true) {
+    const log = $('chatLog');
+    log.appendChild(d);
+    while (log.children.length > 150) log.firstChild.remove();
+    log.classList.remove('empty');
+    log.scrollTop = log.scrollHeight;
+    // yeni mesaj: kutu görünür, 3 sn sonra solarak kaybolur (sohbet açıksa açık kalır); /mute ve /just'ta açılmayabilir
+    if (!pop) return;
+    log.classList.add('show');
+    clearTimeout(this._chatT); this._chatT = setTimeout(() => log.classList.remove('show'), 3000);
+  },
+  // sohbetin ilk satırı her zaman yardım ipucu (kutuyu açmaz)
+  clearChat() { $('chatLog').innerHTML = ''; this.chatSystem('Komutlar için eğik çizgi (/) koyun.', false); },
 
   spec(name, color, enemy) {
     setClass($('specCard'), 'hidden', !name);
@@ -296,7 +330,16 @@ export const hud = {
     }
   },
 
-  scope(on) { setClass($('scope'), 'hidden', !on); setClass($('crosshair'), 'hidden', on); },
+  // c: null | {host, ready, sub}
+  startCard(c) {
+    const el = $('startCard');
+    setClass(el, 'hidden', !c);
+    if (!c) return;
+    setClass(el, 'host', c.host); setClass(el, 'ready', !!c.ready);
+    setText('startSub', c.sub || '');
+  },
+
+  scope(on) { setClass($('scope'), 'hidden', !on); setClass($('crosshair'), 'hidden', on); setClass($('hud'), 'scoped', on); },
 
   scoreboard(show, roster, myId, mapName, ffa) {
     setClass($('scoreboard'), 'hidden', !show);

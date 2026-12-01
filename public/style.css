@@ -629,3 +629,131 @@ kbd { display: inline-block; padding: 2px 8px; border-radius: 5px; background: r
 .slider { display: flex; align-items: center; gap: 10px; }
 .slider input[type=range] { width: 150px; accent-color: #6effa0; cursor: pointer; }
 .slider output { min-width: 44px; text-align: right; font-weight: 700; color: #6effa0; font-variant-numeric: tabular-nums; }
+
+/* ================= v0.13.27 ================= */
+/* dürbün: arayüzün de üstünde (dürbündeyken arayüz görünmez) */
+#scope { z-index: 4; }
+/* Başlat kartı: envanter barı ile nişangah arasında, ortada */
+#startCard { position: fixed; left: 50%; top: 72%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 10px 18px 9px; border-radius: 12px; background: rgba(12,16,22,.78); border: 1px solid rgba(255,255,255,.16); box-shadow: 0 8px 26px rgba(0,0,0,.45); pointer-events: auto; }
+#startCard.hidden { display: none; }
+#startCard small { font-size: 13px; color: #c3ccd6; text-shadow: 0 1px 3px #000; white-space: nowrap; }
+#startBtn { display: none; font: 900 22px 'Segoe UI', sans-serif; letter-spacing: 3px; padding: 10px 34px; border-radius: 9px; cursor: not-allowed;
+  color: #9aa4ae; background: #2a313a; border: 2px solid #3d4652; }
+#startCard.host #startBtn { display: block; }
+#startCard.ready #startBtn { cursor: pointer; color: #062211; background: linear-gradient(180deg, #7dffab, #36c46a); border-color: #b8ffd0; box-shadow: 0 0 24px rgba(110,255,160,.45); animation: startPulse 1.4s ease-in-out infinite; }
+#startBtn kbd { font-size: 13px; vertical-align: middle; color: inherit; border-color: currentColor; background: rgba(0,0,0,.12); }
+@keyframes startPulse { 50% { box-shadow: 0 0 38px rgba(110,255,160,.75); } }
+/* bıçak maçı: kilitli envanter yuvaları */
+.hb-slot.locked { opacity: .32; filter: grayscale(1); }
+.hb-slot.locked::after { content: '🔒'; position: absolute; right: 3px; bottom: 1px; font-size: 13px; filter: none; }
+.hb-slot.locked .hb-ammo { display: none; }
+/* oda kurulumu: işaretlenebilir Botlar kartı */
+.fgroup.checkable h4 { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.fgroup.checkable h4 small { letter-spacing: 1px; font-size: 11px; color: #6effa0; }
+.fgroup.checkable.off h4 small { color: #8a96a3; }
+.gcheck { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; color: #e6ecf2; }
+.gcheck input { position: absolute; opacity: 0; pointer-events: none; }
+.gcheck i { width: 20px; height: 20px; border-radius: 5px; border: 2px solid #4a5666; background: #141a22; display: inline-flex; align-items: center; justify-content: center; }
+.gcheck input:checked + i { background: #36c46a; border-color: #7dffab; }
+.gcheck input:checked + i::after { content: '✓'; color: #062211; font-weight: 900; font-size: 14px; letter-spacing: 0; }
+.fgroup.checkable.off .frow { opacity: .35; pointer-events: none; }
+/* dürbündeyken arayüz merceğin içinden görünmez (yalnız vuruş işareti ve hasar yönü kalır) */
+#hud.scoped > *:not(#hitmarker):not(#dmgIndicators) { visibility: hidden; }
+/* Başlat kartı duraklatma menüsünün de üstünde: Esc ile fare serbest kalınca tıklanabilir */
+#startCard { z-index: 6; }
+#startCard.inmenu { position: static; transform: none; margin: 22px auto 0; width: fit-content; }
+#menu #startCard #startBtn { font: 900 22px 'Segoe UI', sans-serif; letter-spacing: 3px; padding: 10px 34px; border-radius: 9px; color: #9aa4ae; background: #2a313a; border: 2px solid #3d4652; }
+#menu #startCard.ready #startBtn { color: #062211; background: linear-gradient(180deg, #7dffab, #36c46a); border-color: #b8ffd0; }
+
+/* ================= v0.13.30: ana menü bildirimi buzlu cam kartta (oyun içi sistem mesajları gibi) ================= */
+#status { display: block; width: fit-content; max-width: min(640px, 92vw); margin: 14px auto 0; padding: 7px 16px; min-height: 0; border-radius: 8px;
+  font-size: 14px; font-weight: 600; color: #ffd08a; text-align: center; line-height: 1.45; text-shadow: 0 1px 3px rgba(0,0,0,.6);
+  background: rgba(10,14,20,.6); border: 1px solid rgba(255,255,255,.16); backdrop-filter: blur(5px); box-shadow: 0 4px 14px rgba(0,0,0,.3); }
+#status:empty { display: none; }
+
+/* ================= v0.13.34: sohbet — büyük, sabit boyutlu yarı şeffaf kutu; mesajlar kalır ================= */
+#chatLog { left: 16px; bottom: calc(14px + clamp(26px, 3vw, 36px) + 6px + clamp(16px, 1.5vw, 20px) + 52px);
+  width: clamp(300px, 28vw, 460px); height: clamp(170px, 26vh, 260px); max-height: none; box-sizing: border-box;
+  display: flex; flex-direction: column; gap: 3px; padding: 8px 10px; overflow-y: auto; overflow-x: hidden; justify-content: flex-start;
+  font-size: clamp(14px, 1.15vw, 17px); line-height: 1.35;
+  background: rgba(10,14,20,.42); border: 1px solid rgba(255,255,255,.12); border-radius: 8px; backdrop-filter: blur(4px);
+  scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.25) transparent; }
+#chatLog > :first-child { margin-top: auto; } /* mesajlar kutunun altından başlar */
+#chatLog div { background: none; padding: 0; animation: kfIn .2s; }
+#chatLog.empty { visibility: hidden; }
+#hud.chatting #chatLog { visibility: visible; pointer-events: auto; background: rgba(10,14,20,.6); } /* yazarken geçmiş kaydırılabilir */
+#chatInput { width: clamp(300px, 28vw, 460px); font-size: clamp(14px, 1.15vw, 17px); padding: 7px 10px; border-radius: 6px; background: rgba(10,14,20,.75); }
+
+/* ================= v0.13.35: sohbet komut önerileri ("/" yazınca, girişin hemen üstünde) ================= */
+#chatSuggest { position: absolute; left: 16px; bottom: calc(14px + clamp(26px, 3vw, 36px) + 6px + clamp(16px, 1.5vw, 20px) + 12px + 40px);
+  width: clamp(300px, 28vw, 460px); box-sizing: border-box; z-index: 1; display: flex; flex-direction: column;
+  background: rgba(8,10,14,.92); border: 1px solid rgba(255,255,255,.18); border-radius: 6px; overflow: hidden; font-size: clamp(13px, 1.05vw, 15px); }
+#chatSuggest.hidden { display: none; }
+#chatSuggest div { display: flex; gap: 12px; align-items: baseline; padding: 5px 10px; color: #aab3bd; }
+#chatSuggest div b { color: #fff; font-family: Consolas, monospace; min-width: 64px; }
+#chatSuggest div.on { background: rgba(110,255,160,.16); }
+#chatSuggest div.on b { color: #6effa0; }
+
+/* ================= v0.13.36: daha belirgin nişangah (aynı tasarım), kırmızı isabet işareti ================= */
+#crosshair i { box-shadow: 0 0 0 1px rgba(0,0,0,.95), 0 0 4px rgba(0,0,0,.55); }
+#crosshair .t, #crosshair .b { height: 8px; }
+#crosshair .l, #crosshair .r { width: 8px; }
+#crosshair b { box-shadow: 0 0 0 1px rgba(0,0,0,.95); }
+#crosshair.knife i { opacity: .5; }
+#hitmarker { background: linear-gradient(45deg, transparent 45%, #ff2d22 45%, #ff2d22 55%, transparent 55%), linear-gradient(-45deg, transparent 45%, #ff2d22 45%, #ff2d22 55%, transparent 55%);
+  filter: none; }
+#hitmarker.hs { filter: drop-shadow(0 0 3px #ffd84a); }
+#hitmarker.kill { filter: drop-shadow(0 0 4px #ff2d22); }
+.frow.dep-off { opacity: .35; pointer-events: none; }
+
+/* ================= v0.13.46: sohbet kutusu yalnız sohbet açıkken ve yeni mesajda görünür (3 sn sonra solar) ================= */
+#chatLog, #chatLog.empty { visibility: visible; opacity: 0; transition: opacity .7s ease; }
+#chatLog.show, #hud.chatting #chatLog { opacity: 1; transition: opacity .12s ease; }
+/* komut önerileri açıkken kutu onların üstüne kayar */
+#chatLog { bottom: calc(14px + clamp(26px, 3vw, 36px) + 6px + clamp(16px, 1.5vw, 20px) + 52px + var(--sugH, 0px)); }
+#chatLog .sys { color: #aeb8c4; font-style: italic; }
+
+/* ================= v0.13.49: özel mesaj (/tell) ve komut önerisinde parametre ipucu ================= */
+#chatLog .tell { color: #e7d4ff; }
+#chatLog .tell .tl { color: #c49bff; font-weight: 700; }
+#chatSuggest div i { color: #7f8a96; font-style: normal; font-family: Consolas, monospace; font-size: .9em; white-space: nowrap; }
+#chatSuggest div span { margin-left: auto; text-align: right; }
+
+/* ================= v0.13.51: oda kurma ekranının üstünde "kopyalandı" bildirimi (buzlu cam kart) ================= */
+#setupNotice { width: fit-content; margin: 0 auto 14px; padding: 7px 18px; border-radius: 8px; font-size: 14px; font-weight: 600; color: #b8ffd0;
+  background: rgba(10,14,20,.6); border: 1px solid rgba(110,255,160,.35); backdrop-filter: blur(5px); box-shadow: 0 4px 14px rgba(0,0,0,.3); }
+#setupNotice.hidden { display: none; }
+/* v0.13.52: komut önerilerine fareyle tıklanabilir */
+#hud.chatting #chatSuggest { pointer-events: auto; }
+#chatSuggest div { cursor: pointer; }
+#chatSuggest div:hover:not(.on) { background: rgba(255,255,255,.07); }
+/* v0.13.54: öneri listesi kaydırılabilir (en çok 5 satır görünür) */
+#chatSuggest { overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,.3) transparent; }
+#chatSuggest div { flex: none; }
+#chatSuggest div span { flex: 1; min-width: 45%; }
+#chatSuggest div i { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#chatSuggest div b { flex: none; }
+
+/* v0.13.55: parametre ipucu satırı (seçilemez) */
+#chatSuggest div.info { cursor: default; color: #8f99a4; }
+#chatSuggest div.info b { color: #c9d1d9; font-weight: normal; }
+
+/* v0.13.58: oyuna dönme kartı — fare serbestken ortada, nabız gibi atan yeşil çerçeve (tıklama alttaki oyuna geçer) */
+#resumeCard { position: fixed; left: 50%; top: 38%; transform: translate(-50%, -50%); z-index: 6; pointer-events: none;
+  display: flex; align-items: center; gap: 14px; padding: 14px 24px; border-radius: 14px;
+  background: rgba(12,16,22,.72); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  border: 2px solid #6effa0; box-shadow: 0 0 22px rgba(110,255,160,.45), 0 10px 30px rgba(0,0,0,.5);
+  animation: resumePulse 1.2s ease-in-out infinite; }
+#resumeCard.hidden { display: none; }
+#resumeCard b { font-size: 20px; font-weight: 700; letter-spacing: .5px; color: #fff; text-shadow: 0 1px 4px #000; white-space: nowrap; }
+#resumeCard .rc-mouse { position: relative; width: 22px; height: 32px; border: 2.5px solid #6effa0; border-radius: 11px; flex: none; }
+#resumeCard .rc-mouse::before { content: ''; position: absolute; left: 0; top: 0; width: 50%; height: 45%; border-radius: 9px 0 0 0;
+  background: #6effa0; animation: resumeClick 1.2s ease-in-out infinite; }
+@keyframes resumePulse { 50% { transform: translate(-50%, -50%) scale(1.05); box-shadow: 0 0 40px rgba(110,255,160,.8), 0 10px 30px rgba(0,0,0,.5); } }
+@keyframes resumeClick { 0%, 40%, 100% { opacity: .25; } 50%, 80% { opacity: 1; } }
+@media (max-width: 520px) { #resumeCard b { font-size: 16px; white-space: normal; } }
+
+/* v0.13.59: ana menüde sürüm — sağ kenarı Ayarlar yazısıyla, alt kenarı ad penceresiyle aynı hizada */
+#pMain { position: relative; }
+#verTag { position: absolute; right: 19px; bottom: 0; font-size: 13px; color: #7f8a96; letter-spacing: .5px; pointer-events: none; }

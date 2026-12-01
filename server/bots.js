@@ -186,7 +186,7 @@ function fire(room, p, B, w, eye, t, dist) {
   if (t < p.nextFire || p.reloadUntil || t < B.burstPause) return;
   const a = p.ammo[w.id];
   if (!w.melee && (!a || a[0] <= 0)) { room.reload(p); return; }
-  const spd = Math.hypot(B.vel.x, B.vel.z);
+  const spd = Math.hypot(B.vel.x, B.vel.z) / (room.s.speedMul || 1); // hız ayarı isabeti etkilemesin
   const spread = spreadFor(w, { speed: spd, onGround: B.onGround, crouch: false, ads: spd < 1.5 ? 1 : 0, bloom: B.bloom }, room.s.dynCross !== false) + B.L.err;
   const fwd = dirFromAngles(B.aimYaw, B.aimPitch);
   const right = [Math.cos(B.aimYaw), 0, -Math.sin(B.aimYaw)];
@@ -227,9 +227,9 @@ function plan(room, p, B, t) {
 export function updateBot(room, p, dt, t) {
   const B = p.brain, L = B.L;
   if (!p.alive) return;
-  const frozen = room.phase === 'buy' || (room.dm && room.phase === 'over');
+  const frozen = room.phase === 'buy' || room.phase === 'warmup' || (room.dm && room.phase === 'over'); // bekleme etabında botlar yerinde durur
   if (!p.reloadUntil) {
-    const want = p.primary && (p.ammo[p.primary]?.[0] > 0 || p.ammo[p.primary]?.[1] > 0) ? p.primary : p.secondary;
+    const want = room.knife ? 'knife' : p.primary && (p.ammo[p.primary]?.[0] > 0 || p.ammo[p.primary]?.[1] > 0) ? p.primary : p.secondary;
     if (want && p.cur !== want) { p.cur = want; p.nextFire = Math.max(p.nextFire, t + (WEAPONS[want].draw || 0.5) * 1000); }
   }
   const w = WEAPONS[p.cur];
@@ -241,7 +241,8 @@ export function updateBot(room, p, dt, t) {
   if (B.perceiveT <= 0) { B.perceiveT = 0.1; B.target = perceive(room, p, B, eye, t); }
   const tgt = B.target && B.target.alive ? B.target : null;
 
-  let wx = 0, wz = 0, speed = PLAYER.run * w.speed;
+  const mul = room.s.speedMul || 1; // oda ayarı: oyuncu hızı
+  let wx = 0, wz = 0, speed = PLAYER.run * w.speed * mul;
 
   if (tgt && !frozen) {
     if (p.action && B.level !== 'hard') room.cancelAction(p);
@@ -254,7 +255,14 @@ export function updateBot(room, p, dt, t) {
     const yaw = Math.atan2(-dx, -dz) + B.errY, pitch = Math.atan2(dy, hd) + B.errP;
     const err = turnTo(B, yaw, pitch, L.turn, dt);
     const engage = w.pellets ? 12 : w.id === 'longbow' ? 90 : w.id === 'viper' ? 22 : 30;
-    if (dist > engage) {
+    if (w.melee) {
+      // bıçak: hedefe koşarak yaklaş (yakındaysa doğrudan, uzaktaysa yol bularak), menzile girince saldır
+      if (hd > 1.3) {
+        const d = hd < 6 ? [dx / hd, dz / hd] : followPath(room, p, B, [tgt.x, tgt.z], t);
+        if (d) [wx, wz] = d;
+      }
+      if (t >= B.reactAt && dist < w.range - 0.15 && err < 0.35) fire(room, p, B, w, eye, t, dist);
+    } else if (dist > engage) {
       // uzak hedef: göreve/hedefe doğru ilerlerken ateş et
       const o = w.pellets ? { goal: [tgt.x, tgt.z] } : plan(room, p, B, t);
       const d = followPath(room, p, B, o.goal, t); if (d) [wx, wz] = d;
@@ -265,9 +273,9 @@ export function updateBot(room, p, dt, t) {
       wx = Math.cos(B.aimYaw) * B.strafeDir; wz = -Math.sin(B.aimYaw) * B.strafeDir;
       speed *= 0.75;
     }
-    if (t >= B.reactAt && err < Math.max(0.035, 0.5 / dist)) fire(room, p, B, w, eye, t, dist);
-    // bomba: orta mesafedeki hedefe ara sıra at
-    if (t >= p.cdNade && t >= B.reactAt && hd > 6 && hd < 16 && Math.random() < dt * (B.level === 'easy' ? 0.15 : 0.35)) {
+    if (!w.melee && t >= B.reactAt && err < Math.max(0.035, 0.5 / dist)) fire(room, p, B, w, eye, t, dist);
+    // bomba: orta mesafedeki hedefe ara sıra at (bıçak maçında yok)
+    if (!room.knife && t >= p.cdNade && t >= B.reactAt && hd > 6 && hd < 16 && Math.random() < dt * (B.level === 'easy' ? 0.15 : 0.35)) {
       const v = GEAR.nade.speed, th = 0.5 * Math.asin(Math.min(1, PLAYER.gravity * hd / (v * v))) - 0.12;
       const yaw = Math.atan2(-dx, -dz);
       room.throwNade(p, { d: [-Math.sin(yaw) * Math.cos(th), Math.sin(th), -Math.cos(yaw) * Math.cos(th)] });

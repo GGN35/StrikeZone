@@ -19,6 +19,8 @@ export const SETTINGS = {
     { k: 'plantTime', g: 'Spike', l: 'Kurma süresi', t: 'num', min: 1, max: 10, step: 0.5, def: 4, fmt: 'sn' },
     { k: 'defuseTime', g: 'Spike', l: 'İmha süresi', t: 'num', min: 2, max: 15, step: 0.5, def: 7, fmt: 'sn' },
     { k: 'randomSites', g: 'Spike', l: 'Rastgele alanlar', t: 'bool', def: true },
+    // rastgele alanlar açıkken: alanlar her maçta mı, her rauntta mı yeniden seçilsin
+    { k: 'siteSwap', g: 'Spike', l: 'Değiştir', t: 'sel', opts: [['match', 'Her maçta'], ['round', 'Her rauntta']], def: 'match', dep: 'randomSites' },
     { k: 'spikeDrop', g: 'Spike', l: 'Spike\'ı bırakma', t: 'bool', def: true },
     { k: 'sideSwap', g: 'Kurallar', l: 'Yarıda taraf değiştir', t: 'bool', def: true },
     { k: 'friendlyFire', g: 'Kurallar', l: 'Dost ateşi', t: 'bool', def: false },
@@ -34,8 +36,16 @@ export const SETTINGS = {
   rules: [
     { k: 'dynCross', g: 'Kurallar', l: 'Dinamik crosshair', t: 'bool', def: true },
     { k: 'maxHp', g: 'Kurallar', l: 'Maksimum sağlık', t: 'num', ui: 'slider', min: 50, max: 500, step: 10, def: 100 },
+    // bıçak maçı: silahlar ve bomba kilitli; ayar saklanmaz (menü her açılışta kapalı başlar)
+    { k: 'knifeOnly', g: 'Kurallar', l: 'Bıçak modu (yalnız bıçak)', t: 'bool', def: false, noSave: true },
+    // oyuncu (ve bot) hareket hızı çarpanı; saklanmaz
+    { k: 'speedMul', g: 'Kurallar', l: 'Oyuncu hızı', t: 'num', ui: 'slider', min: 1, max: 2, step: 0.1, def: 1, fmt: 'x', noSave: true },
+    // gece: gökyüzü ve ortam karanlık, duvar lambaları yanar; rastgele: oda kurulurken seçilir
+    { k: 'dayNight', g: 'Harita', l: 'Zaman', t: 'sel', opts: [['day', 'Gündüz'], ['night', 'Gece'], ['random', 'Rastgele']], def: 'day', offMaps: ['otopark'] }, // kapalı otoparkta geçersiz
   ],
   bots: [
+    // yerel ağ odasında Botlar kartının işareti: kapalıysa odaya bot eklenmez (botlarla oyna modunda hep açık)
+    { k: 'botsOn', g: 'Botlar', l: 'Botlar', t: 'bool', ui: 'cardToggle', def: false },
     // oyuncu da sayılınca takımlar eşit olsun: 3,5,7,9 bot (+1 oyuncu = 4,6,8,10)
     { k: 'bots', g: 'Botlar', l: 'Bot sayısı', t: 'num', min: 3, max: 9, step: 2, def: 7 },
     { k: 'botLevel', g: 'Botlar', l: 'Bot zorluğu', t: 'sel', opts: [['easy', 'Kolay'], ['normal', 'Normal'], ['hard', 'Zor']], def: 'normal' },
@@ -57,6 +67,7 @@ export function fmtValue(f, v) {
     case 'dk': return v === 0 ? 'Süresiz' : v + ' dk';
     case 'para': return '$' + v;
     case 'limit': return v === 0 ? 'Sınırsız' : String(v);
+    case 'x': return (+v).toFixed(1) + 'x';
     default: return String(v);
   }
 }
@@ -75,7 +86,8 @@ export function sanitize(mode, raw, lan) {
     else if (f.t === 'sel') v = f.opts.some(o => o[0] === v) ? v : f.def;
     out[f.k] = v;
   }
-  if (!lan) out.maxPlayers = 16;
+  if (!lan) { out.maxPlayers = 16; out.botsOn = true; }
+  out.hostStart = !!lan; // yerel ağ odalarında maçı oda kurucusu (host) Başlat ile başlatır
   return out;
 }
 
@@ -86,6 +98,7 @@ export function defaults(mode, lan) {
 
 export function describe(s) {
   const mapName = (MAP_LIST.find(m => m[0] === s.map) || MAP_LIST[0])[1];
-  if (s.mode === 'spike') return `${mapName} · Spike · ${s.winRounds} raunt · ${s.roundTime} sn`;
-  return `${mapName} · Kaos · ${s.teams === 'teams' ? 'Takımlı' : 'Herkes tek'} · ${s.killLimit ? s.killLimit + ' öldürme' : 'sınırsız'} · ${s.timeLimit ? s.timeLimit + ' dk' : 'süresiz'}`;
+  const knife = s.knifeOnly ? ' · Bıçak' : '';
+  if (s.mode === 'spike') return `${mapName} · Spike${knife} · ${s.winRounds} raunt · ${s.roundTime} sn`;
+  return `${mapName} · Kaos${knife} · ${s.teams === 'teams' ? 'Takımlı' : 'Herkes tek'} · ${s.killLimit ? s.killLimit + ' öldürme' : 'sınırsız'} · ${s.timeLimit ? s.timeLimit + ' dk' : 'süresiz'}`;
 }

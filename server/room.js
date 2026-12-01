@@ -17,6 +17,7 @@ const nullConn = { send() {} };
 const WARMUP_START = 3, END_TIME = 6, OVER_TIME = 10, WARMUP_RESPAWN = 2.5;
 
 // sunucu konsolundan değişen ayarlar (server.js yazar)
+// lockTeams: false | 'inmatch' (yalnız bekleme etabında değiştirilebilir) | true
 export const serverFlags = { lockTeams: false, allowBots: true };
 
 export class Room {
@@ -25,15 +26,23 @@ export class Room {
     this.map = getMap(settings.map);
     this.players = new Map(); this.nav = navFor(this.map); this.nades = []; this.smokes = [];
     // rastgele alanlar: maç başında A ve B yeniden seçilir (harita nesnesinin kopyası; ortak harita değişmez)
-    if (settings.mode === 'spike' && settings.randomSites) this.map = { ...this.map, sites: randomSites(this.map, this.nav) };
+    this.baseMap = this.map;
+    if (settings.mode === 'spike' && settings.randomSites) this.map = { ...this.map, sites: randomSites(this.baseMap, this.nav) };
+    // gece/gündüz: rastgele ise oda kurulurken seçilir (istemciler ayarlardan okur)
+    settings.night = !this.map.theme.indoor && (settings.dayNight === 'night' || (settings.dayNight === 'random' && Math.random() < 0.5)); // otopark: hep aynı
     this.phase = 'warmup'; this.phaseEnd = 0; this.round = 0; this.half = 0;
     this.score = { A: 0, B: 0 }; this.lossStreak = { A: 0, B: 0 };
     this.winner = null; this.countdown = 0;
     this.spike = null; this.atkSite = 'A';
     this.botNames = [...BOT_NAMES].sort(() => Math.random() - 0.5);
     this.targetTotal = settings.bots + 1;
-    if (this.dm) this.startDM();
+    this.hostId = null; // odayı kuran (ayrılırsa sıradaki oyuncuya geçer)
+    if (this.dm && !settings.hostStart) this.startDM();
   }
+  get knife() { return !!this.s.knifeOnly; } // bıçak maçı: yalnız bıçak
+  // maçın başlaması için gereken en az oyuncu: Kaos herkes tek => 2 oyuncu, takımlı modlar => her takımda 1
+  canStart() { return this.ffa ? this.list.length >= 2 : this.bothTeams(); }
+  teamsLocked() { const l = serverFlags.lockTeams; return l === true || (l === 'inmatch' && this.phase !== 'warmup'); }
   get dm() { return this.s.mode === 'dm'; }
   get ffa() { return this.dm && this.s.teams === 'ffa'; }
   get atk() { return this.half ? 'B' : 'A'; }
@@ -63,15 +72,24 @@ export class Room {
     return a <= b ? 'A' : 'B';
   }
 
+  // odada aynı adda biri varsa numaralandır: Ali, Ali1, Ali2 ...
+  uniqueName(name) {
+    const taken = new Set(this.list.map(p => p.name.toLocaleLowerCase('tr')));
+    if (!taken.has(name.toLocaleLowerCase('tr'))) return name;
+    for (let i = 1; ; i++) if (!taken.has((name + i).toLocaleLowerCase('tr'))) return name + i;
+  }
   addHuman(client) {
-    const p = this.newPlayer(client.conn, client.name, false, client.char);
+    const p = this.newPlayer(client.conn, this.uniqueName(client.name), false, client.char);
     // insan bir botun yerini alır (toplam sabit kalır)
     if (this.bots().length && this.players.size >= this.targetTotal) this.removeBot(this.ffa ? null : this.biggerTeam());
     p.team = this.ffa ? 'F' : this.smallerTeam();
     this.players.set(p.id, p);
     client.p = p;
+    if (!this.hostId || !this.players.has(this.hostId)) this.hostId = p.id;
+    // Spike'ta maç sürerken katılan izleyici olur; bekleme etabı (ya da yeni maç) gelince doğar
+    p.spectator = !this.dm && this.phase !== 'warmup';
     this.resetLoadout(p);
-    p.conn.send({ type: 'welcome', id: p.id, t: this.now(), team: p.team, map: this.map.name, room: { id: this.id, name: this.name, settings: this.s, sites: this.map.sites }, lockTeams: serverFlags.lockTeams });
+    p.conn.send({ type: 'welcome', id: p.id, t: this.now(), team: p.team, map: this.map.name, room: { id: this.id, name: this.name, settings: this.s, sites: this.map.sites, priv: !!this.priv }, lockTeams: serverFlags.lockTeams });
     this.fillBots();
     if (this.dm || this.phase === 'warmup') { if (this.phase !== 'over') this.spawn(p); else this.sendMe(p, true); }
     else this.sendMe(p, true);
@@ -104,7 +122,8 @@ export class Room {
 
   fillBots() {
     const humans = this.humans().length;
-    let want = serverFlags.allowBots === false ? 0 : Math.max(0, this.targetTotal - humans); // sunucu botları kapattıysa bot eklenmez
+    // sunucu botları kapattıysa ya da odada Botlar kartı işaretsizse bot eklenmez
+    let want = serverFlags.allowBots === false || this.s.botsOn === false ? 0 : Math.max(0, this.targetTotal - humans);
     want = Math.min(want, this.s.maxPlayers - humans);
     let guard = 20;
     while (this.bots().length < want && guard--) this.addBot();
@@ -118,6 +137,11 @@ export class Room {
     if (p.isBot) this.botNames.push(p.name);
     this.broadcast({ type: 'leave', id: p.id });
     if (!quiet) { this.broadcast({ type: 'msg', text: `${p.name} ayrıldı`, small: true }); this.fillBots(); }
+    if (p.id === this.hostId) {
+      const next = this.humans()[0];
+      this.hostId = next ? next.id : null;
+      if (next && this.s.hostStart) this.broadcast({ type: 'msg', text: `${next.name} artık oda yöneticisi (host)`, small: true });
+    }
     this.sendRoster(); this.checkElimination(); this.sendRound();
   }
 
@@ -136,13 +160,14 @@ export class Room {
 
   // ------------------------------------------------ silah/ekipman
   giveAmmo(p, id) { const w = WEAPONS[id]; if (w && !w.melee) p.ammo[id] = [w.mag, w.reserve]; }
-  owns(p, id) { return !!WEAPONS[id]; }
+  owns(p, id) { return this.knife ? id === 'knife' : !!WEAPONS[id]; }
   // Herkes tüm silahlarla doğar (envanter barı). Botların tercih ettiği silah primary/secondary.
   resetLoadout(p) {
     p.ammo = {}; p.reloadUntil = 0; p.armor = 50;
     for (const id of HOTBAR) this.giveAmmo(p, id);
     p.primary = p.loadPrimary; p.secondary = p.loadSecondary;
     if (p.isBot || !WEAPONS[p.cur]) p.cur = p.primary || p.secondary || 'ranger';
+    if (this.knife) p.cur = 'knife';
   }
 
   spawnPoint(p, idx) {
@@ -163,7 +188,7 @@ export class Room {
   spawn(p, idx) {
     const { sp, yaw } = this.spawnPoint(p, idx);
     p.x = sp[0]; p.y = sp[1]; p.z = sp[2]; p.yaw = yaw; p.pitch = 0; p.crouch = false;
-    p.hp = this.maxHp(); p.alive = true; p.hist = []; p.reloadUntil = 0; p.nextFire = 0; p.action = null;
+    p.hp = this.maxHp(); p.alive = true; p.hist = []; p.reloadUntil = 0; p.nextFire = 0; p.action = null; p.stT = this.now();
     p.protectUntil = this.now() + PROTECT_MS;
     if (p.brain) p.brain.reset(p);
     p.conn.send({ type: 'spawn', x: p.x, y: p.y, z: p.z, yaw: p.yaw });
@@ -172,7 +197,7 @@ export class Room {
 
   sendMe(p, full) {
     if (p.isBot) return;
-    const m = { type: 'me', hp: p.hp, armor: p.armor, alive: p.alive, team: p.team, cur: p.cur, cdNade: p.cdNade, cdHeal: p.cdHeal, cdSmoke: p.cdSmoke, protectUntil: p.protectUntil };
+    const m = { type: 'me', hp: p.hp, armor: p.armor, alive: p.alive, team: p.team, cur: p.cur, cdNade: p.cdNade, cdHeal: p.cdHeal, cdSmoke: p.cdSmoke, protectUntil: p.protectUntil, spectator: !!p.spectator };
     if (full) m.ammo = p.ammo;
     p.conn.send(m);
   }
@@ -188,6 +213,7 @@ export class Room {
       type: 'round', mode: this.s.mode, ffa: this.ffa, phase: this.phase, end: this.phaseEnd, round: this.round,
       score: this.score, countdown: this.countdown, winner: this.winner, aliveA: alive('A'), aliveB: alive('B'),
       atk: this.atk, half: this.half, killLimit: this.s.killLimit || 0, winRounds: this.s.winRounds,
+      hostStart: !!this.s.hostStart, host: this.hostId, canStart: this.canStart(),
     });
   }
 
@@ -227,13 +253,24 @@ export class Room {
   // ------------------------------------------------ SPIKE
   startMatch() {
     this.score = { A: 0, B: 0 }; this.round = 0; this.half = 0; this.lossStreak = { A: 0, B: 0 }; this.winner = null;
-    for (const p of this.list) { p.kills = 0; p.deaths = 0; p.alive = false; this.resetLoadout(p); }
+    for (const p of this.list) { p.kills = 0; p.deaths = 0; p.alive = false; p.spectator = false; this.resetLoadout(p); }
     this.broadcast({ type: 'msg', text: 'MAÇ BAŞLIYOR', sub: `${this.s.winRounds} raunt alan kazanır`, big: true });
     this.startRound();
   }
 
+  // rastgele alanları yeniden seç ve herkese bildir
+  rerollSites() {
+    this.map = { ...this.map, sites: randomSites(this.baseMap, this.nav) };
+    this.broadcast({ type: 'sites', sites: this.map.sites });
+  }
+
   startRound() {
     this.round++; this.winner = null;
+    // rastgele alanlar: her maçın ilk rauntunda (ilk maç hariç: ısınmada seçilmişti) ya da ayara göre her rauntta yeniden seçilir
+    if (this.s.randomSites) {
+      if (this.sitesUsed && (this.round === 1 || this.s.siteSwap === 'round')) this.rerollSites();
+      this.sitesUsed = true;
+    }
     const half = this.s.sideSwap && this.round >= this.s.winRounds && this.s.winRounds > 1 ? 1 : 0;
     if (half !== this.half) {
       this.half = half;
@@ -246,7 +283,7 @@ export class Room {
     for (const p of this.list) { p.cdNade = 0; p.cdHeal = 0; p.cdSmoke = 0; }
     const idx = { A: 0, B: 0 };
     for (const p of this.list) {
-      if (!p.team) continue;
+      if (!p.team || p.spectator) continue; // izleyiciler bu maçta doğmaz
       if (p.isBot) botLoadout(p);
       this.resetLoadout(p);
       this.spawn(p, idx[p.team]++);
@@ -283,10 +320,23 @@ export class Room {
   }
 
   toWarmup() {
-    this.setPhase('warmup', 0); this.countdown = 0; this.round = 0; this.half = 0; this.score = { A: 0, B: 0 }; this.spike = null;
-    for (const p of this.list) { if (!p.alive) p.respawnAt = this.now() + 500; this.sendMe(p); }
-    this.broadcast({ type: 'msg', text: 'ISINMA', sub: 'Her takımda en az 1 oyuncu olunca maç başlar' });
-    this.sendRound(); this.sendSpike();
+    this.setPhase('warmup', 0); this.countdown = 0; this.round = 0; this.half = 0; this.score = { A: 0, B: 0 }; this.spike = null; this.winner = null;
+    for (const p of this.list) { p.spectator = false; if (p.action) this.cancelAction(p); if (!p.alive) p.respawnAt = this.now() + 500; this.sendMe(p); }
+    if (this.s.hostStart) this.broadcast({ type: 'msg', text: 'BEKLEME', sub: 'Oda yöneticisi Başlat\'a basınca maç başlar' });
+    else this.broadcast({ type: 'msg', text: 'ISINMA', sub: 'Her takımda en az 1 oyuncu olunca maç başlar' });
+    this.sendRound(); this.sendSpike(); this.sendRoster();
+  }
+
+  // host Başlat'a bastı: bekleme etabında (ya da maç sonunda) yeterli oyuncu varsa geri sayım başlar
+  requestStart(p) {
+    if (!this.s.hostStart || p.id !== this.hostId) return;
+    if (this.phase !== 'warmup' && this.phase !== 'over') return;
+    if (this.countdown) return;
+    if (!this.canStart()) return p.conn.send({ type: 'msg', text: this.ffa ? 'En az 2 oyuncu gerekli' : 'Her takımda en az 1 oyuncu gerekli', small: true });
+    if (this.phase === 'over') { this.setPhase('warmup', 0); this.winner = null; }
+    this.countdown = this.now() + WARMUP_START * 1000;
+    this.broadcast({ type: 'msg', text: `Maç ${WARMUP_START} sn içinde başlıyor` });
+    this.sendRound();
   }
 
   pickSpike(p) {
@@ -373,6 +423,7 @@ export class Room {
   // ------------------------------------------------ Hasar
   hurt(victim, attacker, dmg, wId, zone) {
     if (!victim.alive) return;
+    if (this.phase === 'warmup') return; // bekleme etabında kimse hasar almaz
     const t = this.now();
     if (victim.protectUntil > t) return;
     const pen = WEAPONS[wId] ? WEAPONS[wId].pen : 0.75;
@@ -484,6 +535,7 @@ export class Room {
   // ------------------------------------------------ Bomba ve sağlık kiti
   throwNade(p, m, kind = 'frag') {
     const t = this.now();
+    if (this.knife && kind === 'frag') return; // bıçak maçında bomba kilitli
     const G = kind === 'smoke' ? GEAR.smoke : GEAR.nade, cdKey = kind === 'smoke' ? 'cdSmoke' : 'cdNade';
     if (!p.alive || this.phase === 'buy' || p.action || t < p[cdKey]) return;
     p[cdKey] = t + G.cd * 1000; p.protectUntil = 0;
@@ -562,7 +614,7 @@ export class Room {
 
   setTeam(p, team) {
     if (this.ffa || (team !== 'A' && team !== 'B') || p.team === team) return;
-    if (serverFlags.lockTeams) return p.conn.send({ type: 'msg', text: 'Takım değiştirme sunucu tarafından kilitlendi', small: true });
+    if (this.teamsLocked()) return p.conn.send({ type: 'msg', text: serverFlags.lockTeams === 'inmatch' ? 'Takımlar maç sırasında kilitli' : 'Takım değiştirme sunucu tarafından kilitlendi', small: true });
     const wasAlive = p.alive;
     if (this.spike && this.spike.carrier === p.id) this.dropSpike(p);
     p.team = team; p.alive = false; p.action = null; this.resetLoadout(p);
@@ -584,6 +636,9 @@ export class Room {
         const x = +m.x, y = +m.y, z = +m.z;
         if (![x, y, z].every(Number.isFinite)) return;
         p.x = x; p.y = y; p.z = z; p.yaw = +m.yaw || 0; p.pitch = +m.pitch || 0; p.crouch = !!m.c;
+        // konumun istemcideki zamanı (sunucu saatiyle): diğer istemciler bu zamana göre yumuşak oynatır
+        const now = this.now(), mt = Number(m.t);
+        p.stT = Math.max(p.stT || 0, Number.isFinite(mt) ? Math.min(now, Math.max(now - 1000, mt)) : now);
         if (m.w && this.owns(p, m.w) && p.cur !== m.w) { p.cur = m.w; p.reloadUntil = 0; }
         break;
       }
@@ -592,6 +647,27 @@ export class Room {
       case 'throw': this.throwNade(p, m, m.kind === 'smoke' ? 'smoke' : 'frag'); break;
       case 'heal': this.useHeal(p); break;
       case 'team': this.setTeam(p, m.team); break;
+      case 'start': this.requestStart(p); break;
+      case 'tell': { // /tell: yalnız hedef oyuncu ve gönderen görür
+        const to = this.players.get(Number(m.to));
+        const text = String(m.text || '').replace(/[<>]/g, '').slice(0, 120).trim();
+        if (!text) return;
+        if (!to || to.isBot) return p.conn.send({ type: 'chatsys', text: 'Oyuncu bulunamadı (botlara özel mesaj gönderilemez)' });
+        if (to === p) return p.conn.send({ type: 'chatsys', text: 'Kendine özel mesaj gönderemezsin' });
+        to.conn.send({ type: 'tell', from: p.name, fromId: p.id, team: p.team, text });
+        p.conn.send({ type: 'tell', to: to.name, toId: to.id, team: to.team, text });
+        break;
+      }
+      case 'makehost': { // /makehost: yalnız host, odadaki bir oyuncuya devreder
+        if (p.id !== this.hostId) return p.conn.send({ type: 'chatsys', text: 'Bu komutu yalnız oda yöneticisi (host) kullanabilir' });
+        const to = this.players.get(Number(m.to));
+        if (!to || to.isBot) return p.conn.send({ type: 'chatsys', text: 'Oyuncu bulunamadı (host bir bota devredilemez)' });
+        if (to === p) return p.conn.send({ type: 'chatsys', text: 'Zaten oda yöneticisi sensin' });
+        this.hostId = to.id;
+        this.broadcast({ type: 'msg', text: `${to.name} artık oda yöneticisi (host)`, small: true });
+        this.sendRound();
+        break;
+      }
       case 'use': if (m.on) this.startUse(p); else this.cancelAction(p); break;
       case 'dropspike':
         if (this.s.spikeDrop && p.alive && !p.action && this.spike && this.spike.state === 'carried' && this.spike.carrier === p.id) {
@@ -611,9 +687,13 @@ export class Room {
     const t = this.now();
     for (const p of this.list) {
       if (p.reloadUntil && t >= p.reloadUntil) this.finishReload(p);
-      if (p.brain) updateBot(this, p, dt, t);
-      if (p.alive) { p.hist.push({ t, x: p.x, y: p.y, z: p.z, crouch: p.crouch }); if (p.hist.length > 24) p.hist.shift(); }
-      if (!p.alive && p.team && p.respawnAt && t >= p.respawnAt && (this.dm ? this.phase === 'live' : this.phase === 'warmup')) {
+      if (p.brain) { updateBot(this, p, dt, t); p.stT = t; }
+      // geçmiş (isabet geri sarma) konumun gerçek zamanıyla tutulur
+      if (p.alive) {
+        const ht = p.stT || t, last = p.hist[p.hist.length - 1];
+        if (!last || ht > last.t) { p.hist.push({ t: ht, x: p.x, y: p.y, z: p.z, crouch: p.crouch }); if (p.hist.length > 30) p.hist.shift(); }
+      }
+      if (!p.alive && p.team && p.respawnAt && t >= p.respawnAt && (this.phase === 'warmup' || (this.dm && this.phase === 'live'))) {
         p.respawnAt = 0;
         this.resetLoadout(p); this.spawn(p); this.sendRoster();
       }
@@ -628,9 +708,13 @@ export class Room {
     if (this.nades.length) this.tickNades(dt, t);
     if (this.smokes.length) this.smokes = this.smokes.filter(s => s.until > t);
 
-    if (this.dm) {
+    if (this.s.hostStart && this.phase === 'warmup') {
+      // host başlatmalı oda: geri sayım yalnız Başlat'tan sonra; oyuncu sayısı düşerse iptal
+      if (this.countdown && !this.canStart()) { this.countdown = 0; this.sendRound(); }
+      else if (this.countdown && t >= this.countdown) { this.countdown = 0; if (this.dm) this.startDM(); else this.startMatch(); }
+    } else if (this.dm) {
       if (this.phase === 'live' && this.phaseEnd && t >= this.phaseEnd) this.endDM('Süre doldu');
-      else if (this.phase === 'over' && t >= this.phaseEnd) this.startDM();
+      else if (this.phase === 'over' && t >= this.phaseEnd) { if (this.s.hostStart) this.toWarmup(); else this.startDM(); }
     } else if (this.phase === 'warmup') {
       if (this.bothTeams()) {
         if (!this.countdown) { this.countdown = t + WARMUP_START * 1000; this.sendRound(); this.broadcast({ type: 'msg', text: `Maç ${WARMUP_START} sn içinde başlıyor` }); }
@@ -644,13 +728,13 @@ export class Room {
       if (this.phase === 'buy') { this.setPhase('live', this.s.roundTime); this.broadcast({ type: 'msg', text: 'BAŞLA!', go: true }); this.sendRound(); }
       else if (this.phase === 'live') this.endRound(this.def, 'Süre doldu — Spike kurulamadı');
       else if (this.phase === 'end') this.startRound();
-      else if (this.phase === 'over') this.startMatch();
+      else if (this.phase === 'over') { if (this.s.hostStart) this.toWarmup(); else this.startMatch(); }
     }
 
     const list = [];
     for (const p of this.list) {
       if (!p.team) continue;
-      list.push([p.id, r2(p.x), r2(p.y), r2(p.z), r2(p.yaw), r2(p.pitch), p.crouch ? 1 : 0, WEAPON_IDS.indexOf(p.cur), p.alive ? 1 : 0, p.team === 'A' ? 0 : p.team === 'B' ? 1 : 2, p.action ? 1 : 0, p.protectUntil > t ? 1 : 0]);
+      list.push([p.id, r2(p.x), r2(p.y), r2(p.z), r2(p.yaw), r2(p.pitch), p.crouch ? 1 : 0, WEAPON_IDS.indexOf(p.cur), p.alive ? 1 : 0, p.team === 'A' ? 0 : p.team === 'B' ? 1 : 2, p.action ? 1 : 0, p.protectUntil > t ? 1 : 0, Math.round(p.stT || t)]);
     }
     this.broadcast({ type: 's', t: r2(t), p: list, n: this.nades.map(n => [n.id, r2(n.x), r2(n.y), r2(n.z), Math.round(n.explodeAt), n.kind === 'smoke' ? 1 : 0]) });
   }

@@ -6,11 +6,14 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
+import { spawn } from 'node:child_process';
 import { Room, serverFlags } from './server/room.js';
 import { sanitize, MODES } from './shared/modes.js';
 import { VERSION } from './shared/version.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const timersLater = []; // reset'te durdurulan zamanlayıcılar
+let rl = null; // konsol satır okuyucu
 const PORT = Number(process.env.PORT) || 3000;
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -21,16 +24,28 @@ const MIME = {
 // ---------------------------------------------------------------- Sunucu ayarları (konsol komutlarıyla değişir)
 const CONF_FILE = path.join(ROOT, 'server-config.json');
 const DEFAULTS = { defPreset: 'mid', lockNames: false, lockTeams: false, allowBots: true };
-const conf = { saveconf: false, ...DEFAULTS, bans: [], names: {} };
+// dosyada: saveconf ve savebans her zaman; ayarlar (isim kayıtları dahil) yalnız saveconf açıkken; yasaklar yalnız savebans açıkken
+const conf = { saveconf: false, savebans: false, ...DEFAULTS, bans: [], names: {} };
 try {
-  const saved = JSON.parse(fs.readFileSync(CONF_FILE, 'utf8'));
-  if (saved && saved.saveconf) Object.assign(conf, saved);
+  const saved = JSON.parse(fs.readFileSync(CONF_FILE, 'utf8')) || {};
+  const { bans, savebans, saveconf, ...rest } = saved;
+  if (saveconf) Object.assign(conf, rest, { saveconf: true });
+  if (savebans) { conf.savebans = true; if (Array.isArray(bans)) conf.bans = bans; }
+  // eski sürüm dosyası (savebans yokken yasaklar saveconf ile kaydediliyordu): yasaklar kaybolmasın
+  else if (savebans === undefined && saveconf && Array.isArray(bans) && bans.length) { conf.savebans = true; conf.bans = bans; }
 } catch {}
 if (conf.allowBots === undefined) conf.allowBots = true;
-queueMicrotask(() => { serverFlags.lockTeams = !!conf.lockTeams; serverFlags.allowBots = conf.allowBots !== false; });
+delete conf.censoring; // bu sürümde isim sansürü yok
+// takım kilidi: false | 'inmatch' | true
+const lockMode = v => (v === 'inmatch' ? 'inmatch' : !!v);
+queueMicrotask(() => { serverFlags.lockTeams = lockMode(conf.lockTeams); serverFlags.allowBots = conf.allowBots !== false; });
 function saveConf() {
+  const { bans, savebans, saveconf, ...rest } = conf;
+  const out = { saveconf, savebans };
+  if (saveconf) Object.assign(out, rest); // saveconf kapalıysa kayıtlı ayarlar dosyadan silinir
+  if (savebans) out.bans = bans;          // savebans kapalıysa kayıtlı yasaklar dosyadan silinir
   try {
-    fs.writeFileSync(CONF_FILE, JSON.stringify(conf.saveconf ? conf : { saveconf: false }, null, 2));
+    fs.writeFileSync(CONF_FILE, JSON.stringify(out, null, 2));
   } catch (e) { console.log('  ! Ayarlar kaydedilemedi: ' + e.message); }
 }
 const ipOf = req => String((req.socket && req.socket.remoteAddress) || '').replace(/^::ffff:/, '');
@@ -126,7 +141,8 @@ function nameEntry(ip) {
 }
 function sendLobby(c) {
   const e = conf.lockNames ? nameEntry(c.ip) : null;
-  c.conn.send({ type: 'lobby', rooms: lobbyList(), version: VERSION, defPreset: conf.defPreset, lockNames: conf.lockNames, canRename: !!(e && e.once), yourName: c.name, allowBots: conf.allowBots });
+  c.conn.send({ type: 'lobby', rooms: lobbyList(), version: VERSION, defPreset: conf.defPreset, lockNames: conf.lockNames, canRename: !!(e && e.once),
+    yourName: c.name, allowBots: conf.allowBots });
 }
 function broadcastLobby() { for (const c of clients) if (!c.room) sendLobby(c); }
 
@@ -146,19 +162,20 @@ function onConnect(conn, ip) {
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m !== 'object') return;
     switch (m.type) {
-      case 'hello':
-        c.name = String(m.name || 'Oyuncu').replace(/[<>]/g, '').trim().slice(0, 16) || 'Oyuncu';
-        // isim kilidi: her IP ilk ismiyle kalır; kilit açıkken ilk kez gelen bir kez değiştirebilir
-        if (conf.lockNames) {
-          const e = nameEntry(ip);
-          if (!e) { conf.names[ip] = { n: c.name, once: true }; if (conf.saveconf) saveConf(); }
-          else if (c.name !== e.n) {
-            if (e.once) { e.n = c.name; e.once = false; if (conf.saveconf) saveConf(); }
-            else c.name = e.n;
-          }
-        }
+      case 'hello': {
         c.char = m.char === 'f' ? 'f' : 'm';
+        let name = String(m.name || 'Oyuncu').replace(/[<>]/g, '').trim().slice(0, 16) || 'Oyuncu';
+        // isim kilidi: her IP ilk ismiyle kalır; kilit açıkken ilk kez gelen bir kez değiştirebilir.
+        const e = conf.lockNames ? nameEntry(ip) : null;
+        if (e && name !== e.n && !e.once) name = e.n;
+        if (conf.lockNames) {
+          if (!e) conf.names[ip] = { n: name, once: true };
+          else if (name !== e.n) { e.n = name; e.once = false; }
+          if (conf.saveconf) saveConf();
+        }
+        c.name = name;
         sendLobby(c); return;
+      }
       case 'list': sendLobby(c); return;
       case 'ping': conn.send({ type: 'pong', c: m.c, t: now() }); return;
       case 'create': {
@@ -191,13 +208,13 @@ function onConnect(conn, ip) {
 }
 
 let lastTick = now();
-setInterval(() => {
+timersLater.push(setInterval(() => {
   const t = now(), dt = Math.min(0.1, (t - lastTick) / 1000); lastTick = t;
   for (const r of rooms.values()) {
     try { r.tick(dt); } catch (e) { console.error('Oda hatası:', e); }
   }
-}, 1000 / TICK);
-setInterval(broadcastLobby, 3000);
+}, 1000 / TICK));
+timersLater.push(setInterval(broadcastLobby, 3000));
 
 // ---------------------------------------------------------------- Başlat
 function banner() {
@@ -209,8 +226,15 @@ function banner() {
   console.log('\n  Arkadaşların aynı ağdan yukarıdaki "Yerel ağ" adresini tarayıcıya yazsın.');
   console.log("  Kapatmak için 'stop' yaz ya da Ctrl+C.\n");
 }
-server.listen(PORT, '0.0.0.0', banner);
-server.on('error', e => { console.error('Sunucu hatası:', e.message); process.exit(1); });
+server.once('listening', banner);
+server.listen(PORT, '0.0.0.0');
+let listenTries = 0;
+server.on('error', e => {
+  // reset sonrası eski süreç portu henüz bırakmamış olabilir: kısa bir süre yeniden dene
+  if (e.code === 'EADDRINUSE' && process.env.SZ_RESTARTED && ++listenTries < 30) return setTimeout(() => server.listen(PORT, '0.0.0.0'), 300);
+  console.error('Sunucu hatası:', e.message); process.exit(1);
+});
+
 
 // ---------------------------------------------------------------- Konsol komutları (sunucu çalışırken yazılır)
 const PRESETS = { low: 'low', med: 'mid', mid: 'mid', hi: 'high', high: 'high' };
@@ -219,17 +243,20 @@ const HELP = [
   ['help, ?', 'Komut listesi'],
   ['list', 'Bağlı oyuncular'],
   ['defpreset [low|med|hi]', 'Varsayılan grafik ayarı'],
+  ['setpresets low|med|hi', 'Bağlı herkesin grafik ayarını anında değiştirir'],
   ['ban <isim>', 'Oyuncuyu yasaklar'],
   ['unban <isim|ip>', 'Yasağı kaldırır'],
   ['unban-all', 'Tüm yasakları kaldırır'],
   ['banlist', 'Yasaklananlar'],
   ['locknames [on|off]', 'İsim değiştirme kilidi'],
-  ['lockteams [on|off]', 'Takım değiştirme kilidi'],
-  ['allowbots [on|off]', 'Botlara izin (off: bot maçları kapanır)'],
+  ['lockteams [off|inmatch|on]', 'Takım kilidi (inmatch: yalnız bekleme etabında değişir)'],
+  ['bots [on|off]', 'Botlara izin (off: bot maçları kapanır)'],
   ['stat', 'Sunucu ayarlarının durumu'],
   ['defaults', 'Ayarları varsayılana döndürür'],
-  ['saveconf [on|off]', 'Ayarları kaydetme'],
+  ['saveconf [on|off]', 'Ayarları kaydetme (off: kayıtlı ayarlar silinir)'],
+  ['savebans [on|off]', 'Yasakları kaydetme (off: kayıtlı yasaklar silinir)'],
   ['clear, cls', 'Konsolu temizler'],
+  ['reset', 'Sunucuyu kapatıp yeniden açar'],
   ['stop', 'Sunucuyu kapatır'],
 ];
 // komut çıktıları turuncu, hatalar kırmızı
@@ -237,8 +264,8 @@ const ORANGE = '\x1b[38;5;208m', RED = '\x1b[91m', RESET = '\x1b[0m';
 const say = s => console.log(ORANGE + '  ' + s + RESET);
 const err = s => console.log(RED + '  ' + s + RESET);
 function status() {
-  say(`Grafik varsayılanı: ${PRESET_TR[conf.defPreset]}`); say(`İsim kilidi: ${conf.lockNames ? 'açık' : 'kapalı'}`); say(`Takım kilidi: ${conf.lockTeams ? 'açık' : 'kapalı'}`); say(`Botlar: ${conf.allowBots ? 'açık' : 'kapalı'}`);
-  say(`Kaydetme: ${conf.saveconf ? 'açık' : 'kapalı'}`); say(`Yasaklı IP: ${conf.bans.length}`);
+  say(`Grafik varsayılanı: ${PRESET_TR[conf.defPreset]}`); say(`İsim kilidi: ${conf.lockNames ? 'açık' : 'kapalı'}`); say(`Takım kilidi: ${LOCK_TR[lockMode(conf.lockTeams)]}`); say(`Botlar: ${conf.allowBots ? 'açık' : 'kapalı'}`);
+  say(`Ayarları kaydetme: ${conf.saveconf ? 'açık' : 'kapalı'}`); say(`Yasakları kaydetme: ${conf.savebans ? 'açık' : 'kapalı'}`); say(`Yasaklı IP: ${conf.bans.length}`);
 }
 // Botlu maçları bitir: oyuncular ana menüye döner
 function closeBotRooms() {
@@ -251,12 +278,39 @@ function closeBotRooms() {
   }
   return n;
 }
+const LOCK_TR = { false: 'kapalı', inmatch: 'maç içinde kilitli, bekleme etabında değiştirilebilir', true: 'açık' };
 function changed() {
-  serverFlags.lockTeams = !!conf.lockTeams; serverFlags.allowBots = conf.allowBots !== false;
+  serverFlags.lockTeams = lockMode(conf.lockTeams); serverFlags.allowBots = conf.allowBots !== false;
   for (const r of rooms.values()) r.broadcast({ type: 'prefs', lockTeams: serverFlags.lockTeams }); // oyundakiler de bilsin
-  if (conf.saveconf) saveConf(); broadcastLobby();
+  saveConf(); broadcastLobby(); // dosyaya yalnız izin verilenler yazılır
 }
 const onOff = v => (v === 'on' ? true : v === 'off' ? false : null);
+
+// reset: oyuncular bilgilendirilir, sunucu kapanıp yeniden açılır (oyuncuların sayfası sunucu açılınca kendiliğinden yenilenir).
+// start.bat ile açıldıysa (SZ_LOOP) çıkış kodu 75 ile kapanır ve start.bat yeniden başlatır;
+// değilse yeni süreç bu konsola bağlı başlatılır, eski süreç o kapanana dek bekler.
+let restartingNow = false;
+function restart() {
+  if (restartingNow) return; restartingNow = true;
+  say('Sunucu yeniden başlatılıyor...');
+  saveConf();
+  for (const c of clients) { try { c.conn.send({ type: 'restart' }); c.conn.close(); } catch {} }
+  for (const t of timersLater) clearInterval(t);
+  if (rl) rl.close();
+  let gone = false;
+  const go = () => {
+    if (gone) return; gone = true;
+    if (process.env.SZ_LOOP) return process.exit(75);
+    // konsol girdisi bu süreç üzerinden yeni sunucuya aktarılır (ikisi aynı girdiyi okumaya çalışmasın)
+    const child = spawn(process.execPath, process.argv.slice(1), { stdio: ['pipe', 'inherit', 'inherit'], env: { ...process.env, SZ_RESTARTED: '1', SZ_CONSOLE: '1' } });
+    process.stdin.pipe(child.stdin); process.stdin.resume();
+    child.stdin.on('error', () => {});
+    child.on('exit', code => process.exit(code ?? 0));
+  };
+  server.close(() => go());
+  if (server.closeAllConnections) server.closeAllConnections();
+  setTimeout(go, 1500).unref(); // bağlantılar kapanmazsa yine de
+}
 
 function command(line) {
   const [cmdRaw, ...args] = line.trim().split(/\s+/);
@@ -264,7 +318,7 @@ function command(line) {
   if (!cmd) return;
   switch (cmd) {
     case '?': case 'help':
-      say('Komutlar:'); for (const [c, d] of HELP) say(`  ${c.padEnd(22)} ${d}`); break;
+      say('Komutlar:'); for (const [c, d] of HELP) say(`  ${c.padEnd(27)} ${d}`); break;
     case 'stat': status(); break;
     case 'list': {
       if (!clients.size) { say('Bağlı oyuncu yok.'); break; }
@@ -303,9 +357,18 @@ function command(line) {
     }
     case 'clear': case 'cls':
       process.stdout.write('\x1b[2J\x1b[3J\x1b[H'); banner(); break;
+    case 'setpresets': {
+      const p = PRESETS[(args[0] || '').toLowerCase()];
+      if (!p) { err('Kullanım: setpresets low|med|hi'); break; }
+      conf.defPreset = p; // yeni gelenler de bu ayarla açılır
+      for (const c of clients) c.conn.send({ type: 'gfx', preset: p });
+      say(`Grafik ayarı ${PRESET_TR[p]} yapıldı: ${clients.size} bağlı oyuncuya anında uygulandı (varsayılan da ${PRESET_TR[p]}).`);
+      changed(); break;
+    }
+    case 'reset': restart(); return;
     case 'stop':
       say('Sunucu kapatılıyor...');
-      if (conf.saveconf) saveConf();
+      saveConf();
       for (const c of clients) { try { c.conn.close(); } catch {} }
       server.close(); setTimeout(() => process.exit(0), 200); return;
     case 'banlist': case 'bans':
@@ -321,17 +384,20 @@ function command(line) {
       changed(); break;
     }
     case 'lockteams': {
-      const v = onOff((args[0] || '').toLowerCase());
-      if (!args[0]) { say(`lockteams = ${conf.lockTeams ? 'on (takım değiştirme kapalı)' : 'off (takım değiştirilebilir)'}`); break; }
-      if (v == null) { err('Kullanım: lockteams on|off'); break; }
+      const a = (args[0] || '').toLowerCase();
+      const cur = lockMode(conf.lockTeams);
+      if (!a) { say(`lockteams = ${cur === 'inmatch' ? 'inmatch' : cur ? 'on' : 'off'} — takım kilidi ${LOCK_TR[cur]}`); break; }
+      const v = a === 'inmatch' ? 'inmatch' : onOff(a);
+      if (v == null) { err('Kullanım: lockteams off|inmatch|on'); break; }
       conf.lockTeams = v;
-      say(v ? 'Takım değiştirme kapatıldı: herkes şu anki takımında kalır.' : 'Takım değiştirme açıldı.');
+      say(v === 'inmatch' ? 'Takımlar maç sırasında kilitli; host Başlat\'a basmadan önceki bekleme etabında değiştirilebilir.'
+        : v ? 'Takım değiştirme kapatıldı: herkes şu anki takımında kalır.' : 'Takım değiştirme açıldı.');
       changed(); break;
     }
-    case 'allowbots': {
+    case 'bots': {
       const v = onOff((args[0] || '').toLowerCase());
-      if (!args[0]) { say(`allowbots = ${conf.allowBots ? 'on (botlara izin var)' : 'off (botlar kapalı)'}`); break; }
-      if (v == null) { err('Kullanım: allowbots on|off'); break; }
+      if (!args[0]) { say(`bots = ${conf.allowBots ? 'on (botlara izin var)' : 'off (botlar kapalı)'}`); break; }
+      if (v == null) { err('Kullanım: bots on|off'); break; }
       conf.allowBots = v;
       if (v) say('Botlara izin verildi.');
       else say(`Botlar kapatıldı. ${closeBotRooms()} maç bitirildi.`);
@@ -345,7 +411,16 @@ function command(line) {
       if (!args[0]) { say(`saveconf = ${conf.saveconf ? 'on (ayarlar kaydediliyor)' : 'off (ayarlar kaydedilmiyor)'}`); break; }
       if (v == null) { err('Kullanım: saveconf on|off'); break; }
       conf.saveconf = v; saveConf();
-      say(v ? 'Ayarlar kaydedilecek (server-config.json); sunucu yeniden açılınca geri yüklenir.' : 'Ayarlar artık kaydedilmeyecek; sunucu yeniden açılınca varsayılanlarla başlar.');
+      say(v ? 'Ayarlar kaydedilecek (server-config.json); sunucu yeniden açılınca geri yüklenir.' : 'Ayarlar artık kaydedilmeyecek ve kayıtlı ayarlar silindi; sunucu yeniden açılınca varsayılanlarla başlar.');
+      break;
+    }
+    case 'savebans': {
+      const v = onOff((args[0] || '').toLowerCase());
+      if (!args[0]) { say(`savebans = ${conf.savebans ? 'on (yasaklar kaydediliyor)' : 'off (yasaklar kaydedilmiyor)'}`); break; }
+      if (v == null) { err('Kullanım: savebans on|off'); break; }
+      conf.savebans = v; saveConf();
+      say(v ? 'Yasaklar kaydedilecek; sunucu yeniden açılınca geri yüklenir (saveconf ne olursa olsun).'
+        : 'Yasaklar artık kaydedilmeyecek ve kayıtlı yasaklar silindi (bu oturumdaki yasaklar sunucu kapanana kadar geçerli).');
       break;
     }
     default: err(`Bilinmeyen komut: ${cmd} — komut listesi için help veya ? yaz.`);
@@ -353,8 +428,8 @@ function command(line) {
 }
 
 if (process.stdin.isTTY || process.env.SZ_CONSOLE) {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
-  rl.on('line', line => { if (line.trim().toLowerCase() === 'stop') { command(line); rl.pause(); return; } try { command(line); } catch (e) { err('Komut hatası: ' + e.message); } rl.prompt(); });
-  rl.on('close', () => process.exit(0));
+  rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: '> ' });
+  rl.on('line', line => { if (line.trim().toLowerCase() === 'stop') { command(line); rl.pause(); return; } try { command(line); } catch (e) { err('Komut hatası: ' + e.message); } if (!restartingNow) rl.prompt(); });
+  rl.on('close', () => { if (!restartingNow) process.exit(0); }); // reset'te kapanır ama süreç yeni sunucuyu bekler
   setTimeout(() => { say("Komut listesi için 'help' ya da '?' yaz."); rl.prompt(); }, 300);
 }

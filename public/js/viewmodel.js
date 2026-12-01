@@ -85,7 +85,8 @@ export class ViewModel {
     this.sway.y += (o.mouseDY * 0.00025 - this.sway.y) * Math.min(1, dt * 10);
     this.sway.clampScalar(-0.04, 0.04);
     const mv = Math.min(1, o.speed / 5.4) * (o.onGround ? 1 : 0.2);
-    this.bob += dt * (6 + o.speed * 1.2) * (mv > 0.05 ? 1 : 0);
+    // sallanma adımlara denk: her adımda bir iniş (yürürken ~2,5, koşarken ~3 adım/sn)
+    this.bob += dt * (3.5 + o.speed * 0.75) * (mv > 0.05 ? 1 : 0);
     const bx = Math.sin(this.bob) * 0.012 * mv, by = -Math.abs(Math.cos(this.bob)) * 0.012 * mv;
     const idle = Math.sin(this.t * 1.6) * 0.002;
     this.kick = Math.max(0, this.kick - dt * 9);
